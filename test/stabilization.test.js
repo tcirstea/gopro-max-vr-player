@@ -46,6 +46,21 @@ test('missing and malformed metadata fail open rather than break video',async()=
  const broken=await createMaxStabilization(fixture([packet([identity])],{offset:999999}),frames(2));assert.equal(await broken.prepare(0),null);assert.match(broken.getDiagnostics().reason,/outside/);
  const corrupt=await createMaxStabilization(fixture([Buffer.alloc(16)]),frames(2));assert.equal(await corrupt.prepare(0),null);assert.equal(corrupt.getDiagnostics().status,'unavailable');
 });
+test('stabilization diagnostics omit private paths from metadata and packet read errors',async()=>{
+ for(const failure of [new DOMException('Cannot open /private/Trip.360','NotReadableError'),Error('Could not read Trip.360')]){
+  const fail=async()=>{throw failure;};
+  const unreadable={size:100,slice:()=>({arrayBuffer:fail})};
+  for(const file of [unreadable,fixture([packet([identity])])]){
+   const s=await createMaxStabilization(file,frames(2),fail);
+   assert.equal(await s.prepare(0),null);
+   const report=s.getDiagnostics();
+   assert.equal(report.status,'unavailable');
+   assert.doesNotMatch(JSON.stringify(report),/private|Trip/);
+   assert.match(report.reason,/read.*telemetry/i);
+   s.close();
+  }
+ }
+});
 test('bounded telemetry cache handles distant seeks and close during pending input',async()=>{
  const qs=Array.from({length:10},(_,i)=>axis(0,i*.02));const file=fixture(qs.map((q,i)=>packet([q],undefined,i+1)),{delta:40});
  let reads=0;const s=await createMaxStabilization(file,frames(10),async p=>{reads++;return new Uint8Array(await file.slice(p.offset,p.offset+p.size).arrayBuffer());});
