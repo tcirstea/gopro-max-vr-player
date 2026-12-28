@@ -15,7 +15,15 @@ const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
 export function placePanel(ray,viewer){
  const center=[ray[12]-ray[8]*1.6,ray[13]-ray[9]*1.6,ray[14]-ray[10]*1.6];
  const normal=norm(sub(viewer.slice(12,15),center));
- const right=norm(cross(Math.abs(normal[1])>.98?[0,0,1]:[0,1,0],normal));
+ // World up says nothing about a panel within about 20 degrees of straight below or
+ // above. Keep its text upright for the viewer: level with their right side, or with
+ // the top of their head if they lie on that side and it points at the panel too.
+ let upright=[0,1,0];
+ if(Math.abs(normal[1])>.94){
+  const side=viewer.slice(0,3);
+  upright=Math.abs(dot(side,normal))<.9?cross(normal,side):viewer.slice(4,7);
+ }
+ const right=norm(cross(upright,normal));
  const up=cross(normal,right);
  return {center,normal,right,up};
 }
