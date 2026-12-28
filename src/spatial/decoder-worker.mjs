@@ -3,8 +3,8 @@ import {yuvLayout} from './yuv-color.mjs';
 async function loadCore(threads) {
   const variant = threads > 1 ? 'decoder-mt' : 'decoder-core';
   const [{default:makeDecoder}, response] = await Promise.all([
-    threads > 1 ? import('./decoder-mt.mjs?v=planar1') : import('./decoder-core.mjs?v=planar1'),
-    fetch(new URL(`./${variant}.wasm.gz?v=planar1`, import.meta.url))
+    threads > 1 ? import('./decoder-mt.mjs?v=planar2') : import('./decoder-core.mjs?v=planar2'),
+    fetch(new URL(`./${variant}.wasm.gz?v=planar2`, import.meta.url))
   ]);
   if (!response.ok || !response.body) throw new Error('Spatial decoder download failed.');
   const body = response.headers.get('Content-Encoding')?.includes('gzip')
@@ -13,7 +13,7 @@ async function loadCore(threads) {
   // Another decode thread can grow shared memory without refreshing this
   // worker's exported typed array. Re-read the shared buffer when copying.
   const wasmMemory = threads > 1 ? new WebAssembly.Memory({initial:256, maximum:8192, shared:true}) : undefined;
-  return makeDecoder({wasmBinary, wasmMemory, mainScriptUrlOrBlob: new URL(`./${variant}.mjs?v=planar1`, import.meta.url).href});
+  return makeDecoder({wasmBinary, wasmMemory, mainScriptUrlOrBlob: new URL(`./${variant}.mjs?v=planar2`, import.meta.url).href});
 }
 
 let core, paired = false;

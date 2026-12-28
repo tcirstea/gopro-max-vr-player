@@ -1,4 +1,4 @@
-import {createRenderer} from '../renderer.js?v=planar1';
+import {createRenderer} from '../renderer.js?v=planar2';
 import {createPlaybackDiagnostics,downloadPlaybackDiagnostics} from './playback-diagnostics.mjs';
 
 const $ = id => document.getElementById(id);
@@ -74,7 +74,7 @@ function load(file, autoplay = false) {
   try { renderer.setStereoFlatSources(...views); } catch (error) { fail(error.message); return; }
   note('Opening the MOV and decoding both eyes…');
   metrics();
-  const current = worker = new Worker(new URL('./decoder-worker.mjs?v=planar1', import.meta.url), {type:'module'});
+  const current = worker = new Worker(new URL('./decoder-worker.mjs?v=planar2', import.meta.url), {type:'module'});
   current.onerror = () => { if (worker === current) fail('Could not start the spatial decoder. Try an up-to-date Chrome or Edge and reload.'); };
   current.onmessage = ({data}) => {
     if (worker !== current) return;

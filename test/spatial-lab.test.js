@@ -37,3 +37,7 @@ test('lab keeps asking for a reload after a graphics-context loss, even once it 
  h.contextState.lost=false;h.open();assert.match(h.status(),/Reload this page/);
  assert.equal(h.workers.length,1,'no decoder is started for a picture that cannot be shown');assert.equal(h.page.play.disabled,true);
 });
+test('all lab modules use one cache version, so a visitor never mixes old and new copies',()=>{
+ const versions=['index.html','spatial.mjs','decoder-worker.mjs'].map(name=>[...read(name).matchAll(/\?v=([\w-]+)/g)].map(([,v])=>v));
+ assert.ok(versions.every(list=>list.length));assert.equal(new Set(versions.flat()).size,1);
+});
