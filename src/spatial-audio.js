@@ -17,9 +17,13 @@ export const DECODE_BANDS=Object.freeze({low:Object.freeze([1,3,3,3]),high:Objec
 // Headphone listeners always sit at the centre, so basic decoding may extend above
 // the usual ~700 Hz for loudspeakers: time cues improve up to about here.
 export const CROSSOVER_HZ=1200;
-// Leaves about 12 dB of headroom. HRTF filter peaks still depend on the browser;
-// this is not a limiter.
-export const SPATIAL_HEADROOM=0.25;
+// Level: matched by measurement to the stereo path playing the same programme.
+// The limiter only acts near full scale, scales both ears equally, so it cannot move
+// the image, and delays the sound by 6 ms. DynamicsCompressorNode also always adds
+// its own make-up gain, 0.6 x 5.7 = 3.4 dB at these settings: changing a setting
+// changes the loudness, so measure both together.
+export const SPATIAL_GAIN=.85;
+export const LIMITER=Object.freeze({threshold:-6,knee:0,ratio:20,attack:.002,release:.1});
 export const VIRTUAL_SPEAKERS=Object.freeze([-1,1].flatMap(x=>[-1,1].flatMap(y=>[-1,1].map(z=>{
  const r=1/Math.sqrt(3),direction=Object.freeze([x*r,y*r,z*r]);
  return Object.freeze({direction,position:Object.freeze([-y*r,z*r,-x*r]),gains:Object.freeze([1,y*r,z*r,x*r].map(v=>v/8))});
@@ -62,8 +66,10 @@ export function createSpatialAudio(context,destination=context.destination){
   for(const [type,weights,sign] of [['lowpass',DECODE_BANDS.low,1],['highpass',DECODE_BANDS.high,-1]]){
    const filter=own(discrete(context.createBiquadFilter(),4)),splitter=own(context.createChannelSplitter(4));
    filter.type=type;filter.frequency.value=CROSSOVER_HZ;filter.Q.value=20*Math.log10(.5);input.connect(filter);filter.connect(splitter);
-   weights.forEach((weight,channel)=>{const gain=own(discrete(context.createGain(),1));gain.gain.value=sign*weight*SPATIAL_HEADROOM;splitter.connect(gain,channel,0);bands[channel].push(gain);});
+   weights.forEach((weight,channel)=>{const gain=own(discrete(context.createGain(),1));gain.gain.value=sign*weight*SPATIAL_GAIN;splitter.connect(gain,channel,0);bands[channel].push(gain);});
   }
+  const limiter=own(context.createDynamicsCompressor());for(const [name,value] of Object.entries(LIMITER))limiter[name].value=value;
+  limiter.connect(destination);
   for(const speaker of VIRTUAL_SPEAKERS){
    const panner=own(discrete(context.createPanner(),1));panner.panningModel='HRTF';panner.distanceModel='inverse';panner.refDistance=1;panner.rolloffFactor=0;panner.coneInnerAngle=360;panner.coneOuterAngle=360;panner.coneOuterGain=1;
    if(!coordinates(panner,'position',speaker.position,context.currentTime))panner.setPosition(...speaker.position);
@@ -71,7 +77,7 @@ export function createSpatialAudio(context,destination=context.destination){
     const gain=own(discrete(context.createGain(),1));gain.gain.value=speaker.gains[channel];
     for(const band of bands[channel])band.connect(gain);gain.connect(panner);
    }
-   panner.connect(destination);
+   panner.connect(limiter);
   }
   const listener=context.listener;
   if(!coordinates(listener,'position',[0,0,0],context.currentTime))listener.setPosition(0,0,0);

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {VIRTUAL_SPEAKERS,SPATIAL_HEADROOM,CROSSOVER_HZ,listenerOrientation,createSpatialAudio} from '../src/spatial-audio.js';
+import {VIRTUAL_SPEAKERS,SPATIAL_GAIN,LIMITER,CROSSOVER_HZ,listenerOrientation,createSpatialAudio} from '../src/spatial-audio.js';
 const approx=(actual,expected)=>{assert.equal(actual.length,expected.length);actual.forEach((v,i)=>assert.ok(Math.abs(v-expected[i])<1e-8,`${v} != ${expected[i]}`));};
 test('ACN/SN3D cube decode maps front, left and up to viewer axes without channel swapping',()=>{
  assert.equal(VIRTUAL_SPEAKERS.length,8);
@@ -22,17 +22,24 @@ test('nonfinite, scaled, sheared and mirrored orientation matrices are rejected'
 function fakeContext({legacy=false,failAt=Infinity}={}){
  const nodes=[];const parameter=()=>({value:0,events:[],setValueAtTime(value,time){this.value=value;this.events.push([value,time]);}});
  const spatial=()=>legacy?{setPosition(...v){this.position=v;},setOrientation(...v){this.orientation=v;}}:Object.fromEntries(['positionX','positionY','positionZ','forwardX','forwardY','forwardZ','upX','upY','upZ'].map(k=>[k,parameter()]));
- const create=type=>{if(nodes.length===failAt)throw Error('allocation failed');const node={kind:type,connections:[],disconnects:0,gain:parameter(),frequency:parameter(),Q:parameter(),...spatial(),connect(...args){this.connections.push(args);},disconnect(){this.disconnects++;}};nodes.push(node);return node;};
- return {nodes,currentTime:7,destination:{},listener:spatial(),createGain:()=>create('gain'),createPanner:()=>create('panner'),createBiquadFilter:()=>create('filter'),createChannelSplitter:n=>{const node=create('splitter');node.outputs=n;return node;}};
+ const create=type=>{if(nodes.length===failAt)throw Error('allocation failed');const node={kind:type,connections:[],disconnects:0,gain:parameter(),...Object.fromEntries(['frequency','Q','threshold','knee','ratio','attack','release'].map(k=>[k,parameter()])),...spatial(),connect(...args){this.connections.push(args);},disconnect(){this.disconnects++;}};nodes.push(node);return node;};
+ return {nodes,currentTime:7,destination:{},listener:spatial(),createGain:()=>create('gain'),createPanner:()=>create('panner'),createBiquadFilter:()=>create('filter'),createDynamicsCompressor:()=>create('limiter'),createChannelSplitter:n=>{const node=create('splitter');node.outputs=n;return node;}};
 }
-test('graph preserves four discrete channels and routes 8 mono HRTF panners to destination',()=>{
+test('graph preserves four discrete channels and routes 8 mono HRTF panners through one limiter',()=>{
  const c=fakeContext(),output={},audio=createSpatialAudio(c,output),panners=c.nodes.filter(n=>n.kind==='panner'),splitters=c.nodes.filter(n=>n.kind==='splitter');
  assert.equal(audio.input.channelCount,4);assert.equal(audio.input.channelInterpretation,'discrete');assert.equal(splitters.length,2);assert.equal(panners.length,8);
- for(const p of panners){assert.equal(p.panningModel,'HRTF');assert.equal(p.rolloffFactor,0);assert.equal(p.channelCount,1);assert.equal(p.connections[0][0],output);}
+ for(const p of panners){assert.equal(p.panningModel,'HRTF');assert.equal(p.rolloffFactor,0);assert.equal(p.channelCount,1);assert.deepEqual(p.connections.map(x=>x[0].kind),['limiter']);}
+ const limiters=c.nodes.filter(n=>n.kind==='limiter');assert.equal(limiters.length,1);assert.deepEqual(c.nodes.filter(n=>n.connections.some(x=>x[0]===output)),limiters);
+ for(const [name,value] of Object.entries(LIMITER))assert.equal(limiters[0][name].value,value);
  for(const splitter of splitters){assert.equal(splitter.outputs,4);assert.deepEqual(splitter.connections.map(x=>x[1]),[0,1,2,3]);}
  for(const f of c.nodes.filter(n=>n.kind==='filter')){assert.equal(f.channelCount,4);assert.equal(f.channelCountMode,'explicit');assert.equal(f.channelInterpretation,'discrete');}
  audio.setViewRotation([0,0,-1,0,1,0,1,0,0]);assert.equal(c.listener.forwardX.value,-1);assert.equal(c.listener.forwardZ.value,0);assert.equal(c.listener.upY.value,1);
  audio.close();audio.close();assert.ok(c.nodes.every(n=>n.disconnects===1));audio.setViewRotation([]);
+});
+test('spatial level is matched to stereo, allowing for the make-up gain the limiter node adds itself',()=>{
+ const makeup=-LIMITER.threshold*(1-1/LIMITER.ratio)*.6,level=20*Math.log10(SPATIAL_GAIN)+makeup;
+ // A hard-knee limiter below full scale; ~+2 dB replaces what HRTF filtering takes away.
+ assert.ok(LIMITER.threshold<0&&LIMITER.knee===0&&LIMITER.ratio>=20);assert.ok(level>1&&level<3,`${level} dB`);
 });
 // Complex signal each panner receives for one frequency, following the real connections.
 const mul=(a,b)=>[a[0]*b[0]-a[1]*b[1],a[0]*b[1]+a[1]*b[0]],add=(a,b)=>[a[0]+b[0],a[1]+b[1]],angle=v=>Math.atan2(v[1],v[0]);
@@ -49,7 +56,7 @@ function feeds(c,input,f,channels){
 test('low frequencies are decoded with basic gains and high ones with max-rE, without a phase shift between W and Y,Z,X',()=>{
  const c=fakeContext(),{input}=createSpatialAudio(c,{}),left=[1,1,0,0];
  for(const [f,ratio,level]of [[40,3,1],[15000,Math.sqrt(3),Math.sqrt(3)]])feeds(c,input,f,left).forEach((v,i)=>{
-  const y=VIRTUAL_SPEAKERS[i].direction[1],want=level*SPATIAL_HEADROOM*(1+ratio*y)/8;assert.ok(Math.abs(Math.hypot(...v)-Math.abs(want))<.002*SPATIAL_HEADROOM,`${f} Hz, speaker ${i}: ${Math.hypot(...v)} != ${want}`);
+  const y=VIRTUAL_SPEAKERS[i].direction[1],want=level*SPATIAL_GAIN*(1+ratio*y)/8;assert.ok(Math.abs(Math.hypot(...v)-Math.abs(want))<.002*SPATIAL_GAIN,`${f} Hz, speaker ${i}: ${Math.hypot(...v)} != ${want}`);
  });
  // All speakers must agree on phase through the crossover, or sources move as the head turns.
  let previous=0;for(const f of [100,300,700,CROSSOVER_HZ,2000,4000,9000]){
