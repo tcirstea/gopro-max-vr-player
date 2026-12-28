@@ -100,3 +100,13 @@ test('standby large-file preparation warms only one chunk, reuses it after reset
 test('standby short-file preparation reuses the one shared allocation across decoder reads',async()=>{
  const file=source(),input=createMovieInput(file);await input.prepare();input.reset();await input.read({offset:8,size:4},0);await input.read({offset:80,size:4},1);assert.deepEqual(file.reads,[[0,128]]);input.close();
 });
+
+test('failed small-file preparation is retried by the next consumer, not replayed',async()=>{
+ let reads=0;
+ const input=createMovieInput({size:32,slice(start,end){reads++;return {async arrayBuffer(){if(reads===1)throw new Error('Transient local read failure');return new ArrayBuffer(end-start);}};}});
+ try{
+  await assert.rejects(input.read({offset:0,size:1},0),/Transient/);
+  assert.equal((await input.read({offset:0,size:4},0)).byteLength,4);
+  assert.equal(reads,2);assert.equal(input.getInputState().preparing,false);
+ }finally{input.close();}
+});

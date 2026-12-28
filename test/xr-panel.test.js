@@ -367,3 +367,23 @@ test('transparent caption preserves GL blend/unpack state on draw, upload failur
   assert.deepEqual(parameters,original);assert.deepEqual(enabled,{BLEND:false,DEPTH_TEST:true});
  }
 });
+
+test('panel and caption are not drawn mirrored from behind, and browsing does not repaint for playback progress',t=>{
+ const h=harness(t);let draws=0,uploads=0;
+ h.gl.drawArrays=()=>draws++;h.gl.texImage2D=()=>uploads++;
+ const identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+ const front={projectionMatrix:identity,transform:{matrix:identity,inverse:{matrix:identity}}};
+ h.panel.draw(front);assert.equal(draws,1);
+ const behind=[...identity];behind[14]=-3.2; // eye behind the panel plane at z=-1.6
+ h.panel.draw({projectionMatrix:identity,transform:{matrix:behind,inverse:{matrix:identity}}});
+ assert.equal(draws,1,'no mirrored panel from behind');
+ // Transport progress still repaints.
+ const transportUploads=uploads;h.state.currentTime+=1;h.panel.draw(front);
+ assert.ok(uploads>transportUploads);
+ // The playlist window shows no progress bar or clock, so advancing
+ // playback must not re-upload its 1024x768 texture every frame.
+ h.state.playlist={items:[{id:1,name:'clip',thumbnail:null}],selectedId:1,version:0};
+ openPlaylist(h);h.panel.draw(front);const browsingUploads=uploads;
+ for(let i=0;i<10;i++){h.state.currentTime+=.1;h.panel.draw(front);}
+ assert.equal(uploads,browsingUploads);
+});

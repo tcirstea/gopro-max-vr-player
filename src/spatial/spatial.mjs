@@ -1,5 +1,5 @@
 import {createRenderer} from '../renderer.js?v=planar2';
-import {createPlaybackDiagnostics,downloadPlaybackDiagnostics} from './playback-diagnostics.mjs';
+import {createPlaybackDiagnostics,downloadPlaybackDiagnostics} from './playback-diagnostics.mjs?v=planar2';
 
 const $ = id => document.getElementById(id);
 const canvas = $('view'), play = $('play'), size = $('size');
@@ -204,7 +204,7 @@ try {
     renderer.setDesktopMirror(mirror.checked);
     if (selected) load(selected);
   };
-  download.onclick = () => { if (diag) downloadPlaybackDiagnostics(diag); };
+  download.onclick = () => { try { if (diag) downloadPlaybackDiagnostics(diag); } catch { note('Could not save the local diagnostics report. Playback has not been changed.'); } };
   document.addEventListener('visibilitychange', () => diag?.resetCadence());
   $('threads-row').hidden = !isolated;
   multicore.hidden = isolated || !navigator.serviceWorker;

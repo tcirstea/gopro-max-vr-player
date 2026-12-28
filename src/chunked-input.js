@@ -72,15 +72,19 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
   stats.readOperations++;if(entry.speculative)stats.prefetchReadOperations++;
   stats.maxReservedBytes=Math.max(stats.maxReservedBytes,reservedBytes);stats.maxActiveReads=Math.max(stats.maxActiveReads,activeReads);
   const start=performance.now();
-  // Attach both handlers immediately, including for speculative reads. A
-  // speculative error is reported only if that chunk is actually demanded.
+  // Attach both handlers immediately, including for speculative reads.
   Promise.resolve().then(()=>file.slice(entry.start,entry.end).arrayBuffer()).then(data=>settled(data,null),error=>settled(null,error));
   function settled(data,error){
    activeReads--;const elapsed=performance.now()-start;stats.readMilliseconds+=elapsed;stats.maxReadMilliseconds=Math.max(stats.maxReadMilliseconds,elapsed);stats.bytesRead+=data?.byteLength||0;
    if(closed||entry.generation!==generation||entries.get(entry.key)!==entry){reservedBytes-=bytes;stats.discardedReads++;queueDrain();return;}
    if(!error&&data?.byteLength!==bytes)error=new Error('Truncated video input chunk.');
-   if(error){reservedBytes-=bytes;entry.state='error';entry.error=error;}
-   else{entry.state='ready';entry.data=data;entry.lastUse=++clock;}
+   if(error){
+    reservedBytes-=bytes;
+    // A reader may already be waiting when a prefetch fails. All such readers
+    // share one foreground retry, whose failure reaches finishRequests().
+    if(entry.speculative)entry.state='retry';
+    else{entry.state='error';entry.error=error;}
+   }else{entry.state='ready';entry.data=data;entry.lastUse=++clock;}
    queueDrain();
   }
  }
@@ -89,10 +93,18 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
   finishRequests();
   // Bound queued work as well as allocations. Only declared consumers and their
   // next sample-table transitions can request background work.
-  for(const [key,entry] of entries){if(!entry.refs&&!wanted(key)&&(entry.state==='queued'||entry.state==='error'))entries.delete(key);}
+  for(const [key,entry] of entries){
+   // Current readers have received the foreground error. A later request
+   // may try again, but lookahead alone must never trigger a retry.
+   if(entry.state==='error'){entry.state='retry';delete entry.error;}
+   if(!entry.refs&&!wanted(key)&&(entry.state==='queued'||entry.state==='retry'))entries.delete(key);
+  }
   for(const keys of ahead)for(const key of keys)entryFor(key);
   while(activeReads<maxConcurrentReads){
-   const queued=[...entries.values()].filter(entry=>entry.state==='queued'&&(entry.refs||wanted(entry.key))).sort((a,b)=>Number(Boolean(b.refs))-Number(Boolean(a.refs))||a.lastUse-b.lastUse);
+   const queued=[...entries.values()].filter(entry=>entry.state==='retry'
+    ? entry.refs>0
+    : entry.state==='queued'&&(entry.refs||wanted(entry.key))
+   ).sort((a,b)=>Number(Boolean(b.refs))-Number(Boolean(a.refs))||a.lastUse-b.lastUse);
    let started=false;
    for(const entry of queued){if(makeRoom(entry,Boolean(entry.refs))){startRead(entry);started=true;break;}}
    if(!started)break;
@@ -133,7 +145,8 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
    const keys=keysFor(sample);
    if(keys.length>2)return Promise.reject(new Error('Sample exceeds the chunk buffer safety limit.'));
    current[trackIndex]=keys;
-   const needed=keys.map(entryFor);needed.forEach(entry=>{entry.refs++;entry.lastUse=++clock;});
+   const needed=keys.map(entryFor);
+   needed.forEach(entry=>{entry.refs++;entry.lastUse=++clock;});
    if(needed.every(entry=>entry.state==='ready'))stats.cacheHits++;
    if(needed.some(entry=>entry.speculative&&(entry.state==='ready'||entry.state==='loading')))stats.prefetchHits++;
    if(prefetch)updateAhead(sample,trackIndex,sampleIndex,keys);

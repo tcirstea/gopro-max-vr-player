@@ -130,3 +130,12 @@ test('firmware-only metadata is retained and malformed optional user data preser
   const firmwareOnly=await readPlaylistMetadata(file(box('moov',box('udta',box('GPMF',firmware)))));
   assert.equal(firmwareOnly.cameraModel,null);assert.equal(firmwareOnly.cameraFirmware,'TEST.01');
 });
+
+test('malformed trailing moov box does not hide salvaged date and duration', async () => {
+  const seconds = date / 1000 + 2082844800;
+  const mvhd = box('mvhd', words(0, seconds, seconds, 1000, 60000));
+  const bad = Buffer.alloc(8); bad.writeUInt32BE(999999); bad.write('free', 4);
+  const result = await readPlaylistMetadata(file(box('moov', mvhd, bad)));
+  assert.equal(result.dateTaken, date);
+  assert.equal(result.duration, 60);
+});

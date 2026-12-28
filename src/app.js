@@ -22,8 +22,9 @@ function saveGalleryPreference(name,value){
  try{window.localStorage.setItem(`gopro-max-vr-player.gallery.${name}`,String(value));}catch{/* Storage may be blocked; keep the choice for this session. */}
 }
 // Audio preferences belong to this session, not the loaded media. Unsupported
-// modes must never overwrite the preferred mode.
-const preferences={muted:$('muted').checked,volume:1,audioMode:'stereo',generateThumbnails:readGalleryPreference('generateThumbnails',true),doubleHeightRows:readGalleryPreference('doubleHeightRows',false)};
+// modes must never overwrite the preferred mode. A reload starts muted at
+// full volume with stereo, whatever the browser restored into the controls.
+const preferences={muted:true,volume:1,audioMode:'stereo',generateThumbnails:readGalleryPreference('generateThumbnails',true),doubleHeightRows:readGalleryPreference('doubleHeightRows',false)};
 function syncAudioPreferences(){
  $('muted').checked=preferences.muted;$('volume').value=preferences.volume;
  video.muted=preferences.muted;video.volume=preferences.volume;
@@ -404,7 +405,7 @@ $('double-height-rows').addEventListener('change',()=>{
  preferences.doubleHeightRows=$('double-height-rows').checked;saveGalleryPreference('doubleHeightRows',preferences.doubleHeightRows);
  playlistVersion++;playlistBrowser.render();
 });
-syncAudioMode();
+syncAudioPreferences();
 function discardSelection(){
  cancelRelativeSeek();completeMediaReady(false);nextClipPreload.cancel();latestPlayback=null;++generation;
  stopPreview();playlistEpoch++;playlistVersion++;playlist=[];playlistIndex=-1;playWhenReady=false;mediaOpening=false;pendingPlayback=0;

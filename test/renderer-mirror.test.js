@@ -28,7 +28,7 @@ function harness({maxTexture=8192,maxRenderbuffer=8192,maxViewport=[8192,8192],p
   clear:()=>clears.push({framebuffer,viewport:[...viewport]}),
   texImage2D:()=>uploads++
  },{get:(obj,key)=>key in obj?obj[key]:/^[A-Z_0-9]+$/.test(key)?key:()=>({})});
- const canvas={width:800,height:500,clientWidth:800,clientHeight:500,getContext:()=>gl,focus(){},setPointerCapture(){},addEventListener:(n,f)=>canvasEvents[n]=f,dispatchEvent:e=>events.push(e)};
+ const canvas={width:800,height:500,clientWidth:800,clientHeight:500,getContext:()=>gl,focus(){},setPointerCapture(){},addEventListener:(n,f)=>canvasEvents[n]=f,dispatchEvent:e=>events.push(e),classList:{classes:new Set(),toggle(name,on){if(on)this.classes.add(name);else this.classes.delete(name);}}};
  const input={handedness:'right',gripSpace:{},gamepad:{mapping:'xr-standard',axes:[0,0,0,0],buttons:Array.from({length:6},()=>({pressed:false}))}};
  const session={visibilityState:'visible',inputSources:[input],renderState:{},async requestReferenceSpace(){return {};},updateRenderState(s){Object.assign(this.renderState,s);},addEventListener:(n,f)=>sessionEvents[n]=f,requestAnimationFrame:f=>xrFrame=f,async end(){sessionEvents.end?.();}};
  const document={hidden:false,getElementById:()=>null,addEventListener:(n,f)=>documentEvents[n]=f};
@@ -241,10 +241,13 @@ test('desktop flat disables pan, roll and keyboard tilt while preserving panoram
  const h=harness();h.canvasEvents.pointerdown({pointerId:1,button:0,clientX:0,clientY:0});h.canvasEvents.pointermove({pointerId:1,clientX:20,clientY:30});h.canvasEvents.pointerup({pointerId:1});h.windowTick();
  const yaw=h.uniforms.yaw,pitch=h.uniforms.pitch;h.renderer.setSource({videoWidth:1920,videoHeight:1080},{projection:'flat'});
  for(const button of [0,2]){h.canvasEvents.pointerdown({pointerId:1,button,clientX:0,clientY:0});h.canvasEvents.pointermove({pointerId:1,clientX:80,clientY:80,buttons:button===2?2:1});h.canvasEvents.pointerup({pointerId:1});}
- h.canvasEvents.keydown({key:'ArrowUp',preventDefault(){}});h.canvasEvents.wheel({deltaY:-100,preventDefault(){}});h.windowTick();
+ assert.ok(h.canvas.classList.classes.has('flat-view'),'flat canvas does not promise a grab cursor');
+ let tiltPrevented=false;h.canvasEvents.keydown({key:'ArrowUp',preventDefault(){tiltPrevented=true;}});
+ assert.equal(tiltPrevented,false,'disabled tilt keys keep their native scroll behavior');
+ h.canvasEvents.wheel({deltaY:-100,preventDefault(){}});h.windowTick();
  assert.equal(h.uniforms.yaw,yaw);assert.equal(h.uniforms.pitch,pitch);assert.equal(h.uniforms.roll,0);assert.ok(h.uniforms.flatDistance<2);
  h.canvasEvents.pointerdown({button:1,preventDefault(){}});h.windowTick();assert.equal(h.uniforms.flatDistance,2);
- h.renderer.setSource(null);h.canvasEvents.keydown({key:'ArrowUp',preventDefault(){}});h.windowTick();assert.equal(h.uniforms.pitch,pitch+.1);
+ h.renderer.setSource(null);assert.ok(!h.canvas.classList.classes.has('flat-view'));h.canvasEvents.keydown({key:'ArrowUp',preventDefault(){}});h.windowTick();assert.equal(h.uniforms.pitch,pitch+.1);
 });
 
 test('stereo flat screen picks texture by eye, not view order, and ordinary video restores mono', async()=>{
@@ -290,4 +293,10 @@ test('8-bit spatial color maps limited black/white and neutral chroma; handles o
  assert.equal(levels[2],128/255);
  assert.ok(coeff[0]>coeff[3]*.8);
  assert.deepEqual(yuvLayout(5,3),{planes:[[0,15,5,3],[79,6,3,2],[149,6,3,2]],bytes:155});
+});
+
+test('a view without a layer viewport is skipped instead of breaking the XR frame',async()=>{
+ const h=harness();await h.renderer.enterVR();h.viewports.left=null;h.tick();
+ assert.equal(h.draws.length,1,'only the right eye draws');assert.equal(h.advances,1);
+ h.viewports.left={x:0,y:0,width:400,height:400};h.tick(20);assert.equal(h.draws.length,3);
 });

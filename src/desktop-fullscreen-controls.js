@@ -42,8 +42,7 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
   function sync(){
     if(disposed)return;
     const fullscreen=doc.fullscreenElement===viewer;
-    button.textContent=fullscreen?'Exit full screen':'Full screen';
-    button.setAttribute('aria-pressed',String(fullscreen));
+    if(button){button.textContent=fullscreen?'Exit full screen':'Full screen';button.setAttribute('aria-pressed',String(fullscreen));}
     const next=fullscreen;
     if(next===active)return;
     clearTimer();held.clear();keyboardFocus=false;pointerFocus=null;dismissed=false;

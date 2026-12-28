@@ -143,7 +143,7 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
  function paint(state){
  if(browsing)layout(state);
  const progress=preview??(state.duration>0?clamp(state.currentTime/state.duration):0);
- const key=JSON.stringify([browsing,viewMode,page,state.playlist?.version,state.playlist?.doubleHeightRows,state.playlist?.sort,state.playlist?.descending,state.playlist?.selectedId,state.playlist?.items?.map(item=>[item.id,item.name,!!item.thumbnail]),state.playing,state.canPlay,state.canSeek,state.canPrevious,state.canNext,state.canMute,state.muted,Math.floor(state.currentTime||0),Math.floor(state.duration||0),progress,hover]);
+ const key=JSON.stringify([browsing,viewMode,page,state.playlist?.version,state.playlist?.doubleHeightRows,state.playlist?.sort,state.playlist?.descending,state.playlist?.selectedId,state.playlist?.items?.map(item=>[item.id,item.name,!!item.thumbnail]),state.playing,state.canPlay,state.canSeek,state.canPrevious,state.canNext,state.canMute,state.muted,browsing?0:Math.floor(state.currentTime||0),browsing?0:Math.floor(state.duration||0),browsing?0:progress,hover]);
  if(key===lastPaint)return;lastPaint=key;
  canvas.height=browsing?768:320;
  if(browsing){paintPlaylist(state);}else{
@@ -194,6 +194,10 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
  },
  draw(view){
   if(disposed||!visible||!panel)return;
+  // From behind, the quad would show mirrored text that ray selection already
+  // refuses; hide panel and caption like the flat screen hides its back.
+  const eye=view.transform?.position?[view.transform.position.x,view.transform.position.y,view.transform.position.z]:view.transform?.matrix?.slice(12,15);
+  if(eye&&dot(panel.normal,sub(eye,panel.center))<=0)return;
   const state=getState(),caption=xrClipCaption(state.playlist);
   const old={program:gl.getParameter(gl.CURRENT_PROGRAM),buffer:gl.getParameter(gl.ARRAY_BUFFER_BINDING),active:gl.getParameter(gl.ACTIVE_TEXTURE),flip:gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),premultiply:gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL),blendSrcRGB:gl.getParameter(gl.BLEND_SRC_RGB),blendDstRGB:gl.getParameter(gl.BLEND_DST_RGB),blendSrcAlpha:gl.getParameter(gl.BLEND_SRC_ALPHA),blendDstAlpha:gl.getParameter(gl.BLEND_DST_ALPHA),blendEquationRGB:gl.getParameter(gl.BLEND_EQUATION_RGB),blendEquationAlpha:gl.getParameter(gl.BLEND_EQUATION_ALPHA),depth:gl.isEnabled(gl.DEPTH_TEST),blend:gl.isEnabled(gl.BLEND),enabled:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_ENABLED),attribBuffer:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),size:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_SIZE),type:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_TYPE),normalized:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_NORMALIZED),stride:gl.getVertexAttrib(attribute,gl.VERTEX_ATTRIB_ARRAY_STRIDE),offset:gl.getVertexAttribOffset(attribute,gl.VERTEX_ATTRIB_ARRAY_POINTER)};
   gl.activeTexture(gl.TEXTURE0);const oldTexture=gl.getParameter(gl.TEXTURE_BINDING_2D);

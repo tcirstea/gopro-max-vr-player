@@ -9,6 +9,9 @@ self.addEventListener('fetch', event => {
   event.respondWith((async () => {
     const response = await fetch(request);
     if (response.type === 'opaque' || response.type === 'opaqueredirect') return response;
+    // The Response constructor rejects these statuses with a body stream;
+    // passing them through beats failing the load to add headers.
+    if (response.status === 204 || response.status === 205 || response.status === 304) return response;
     const headers = new Headers(response.headers);
     headers.set('Cross-Origin-Embedder-Policy','require-corp');
     headers.set('Cross-Origin-Opener-Policy','same-origin');

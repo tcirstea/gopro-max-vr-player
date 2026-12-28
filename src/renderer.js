@@ -30,7 +30,7 @@ export function createRenderer(canvas) {
   gl.uniform1i(loc('panorama'),0);gl.uniform1i(loc('trackOne'),1);
   let source=null,sourceAspect=16/9,dirty=true,yaw=0,pitch=0,roll=0,fov=Math.PI/2,lastPointer=null,mode=0,session=null,referenceSpace=null;
   let stabilization=quaternionMatrix(IDENTITY_QUATERNION),orientationCallback=null,frameCallback=null,lastView=quaternionMatrix(IDENTITY_QUATERNION);
-  let xrTransition=null;
+  let xrTransition=null,vrButtonSync=null;
   let xrCenter=quaternionMatrix(IDENTITY_QUATERNION),pendingRecenter=false;
   // Which way the viewer faced, about gravity, when Reset view last put the front there.
   let resetHeading=quaternionMatrix(IDENTITY_QUATERNION);
@@ -163,7 +163,7 @@ export function createRenderer(canvas) {
     const layer=session.renderState.baseLayer;
     gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);gl.clear(gl.COLOR_BUFFER_BIT);
     let lastViewport=null;
-    for(const view of pose.views){lastViewport=layer.getViewport(view);drawXRView(view,lastViewport);}
+    for(const view of pose.views){const viewport=layer.getViewport(view);if(!viewport||!(viewport.width>0&&viewport.height>0))continue;lastViewport=viewport;drawXRView(view,viewport);}
     if(!desktopMirror)return;
     try{
       if((session.visibilityState&&session.visibilityState!=='visible')||document.hidden){clearMirror();return;}
@@ -197,7 +197,7 @@ export function createRenderer(canvas) {
       // changing the center ray. Apply before pitch/yaw in both shader and audio.
       roll=(roll+(e.clientX-lastPointer.x)*.004)%(2*Math.PI);
     }else{
-      yaw+=(e.clientX-lastPointer.x)*.004;
+      yaw=(yaw+(e.clientX-lastPointer.x)*.004)%(2*Math.PI);
       pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-lastPointer.y)*.004));
     }
     lastPointer.x=e.clientX;lastPointer.y=e.clientY;
@@ -208,15 +208,31 @@ export function createRenderer(canvas) {
   document.addEventListener?.('visibilitychange',()=>{if(document.hidden){endPointer();clearMirror();}});
   canvas.addEventListener('contextmenu',e=>e.preventDefault());
   canvas.addEventListener('auxclick',e=>{if(e.button===1)e.preventDefault();});
-  canvas.addEventListener('wheel',e=>{e.preventDefault();const time=e.timeStamp??performance.now();if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();lastWheelTime=time;zoom(e.deltaY,time);},{passive:false});
-  canvas.addEventListener('keydown',e=>{if(e.defaultPrevented||e.isComposing||e.altKey||e.ctrlKey||e.metaKey||!['ArrowUp','ArrowDown','+','=','-'].includes(e.key))return;e.preventDefault();if(mode!==2)pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.key==='ArrowUp'?.1:e.key==='ArrowDown'?-.1:0)));const delta=e.key==='-'?100:['+','='].includes(e.key)?-100:0;if(delta)zoom(delta,e.timeStamp??performance.now());});
+  canvas.addEventListener('wheel',e=>{
+    // Read deltaY first so Firefox keeps its pixel scaling. Reading deltaMode
+    // first can expose a device-dependent line count and double the zoom step.
+    const deltaY=e.deltaY;
+    if(!deltaY)return;
+    const deltaMode=e.deltaMode;
+    e.preventDefault();
+    const time=e.timeStamp??performance.now();
+    if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();
+    lastWheelTime=time;
+    // Normalize lines and pages to pixels before applying zoom detents.
+    zoom(deltaY*(deltaMode===1?40:deltaMode===2?400:1),time);
+  },{passive:false});
+  canvas.addEventListener('keydown',e=>{if(e.defaultPrevented||e.isComposing||e.altKey||e.ctrlKey||e.metaKey||!['ArrowUp','ArrowDown','+','=','-'].includes(e.key)||(mode===2&&(e.key==='ArrowUp'||e.key==='ArrowDown')))return;e.preventDefault();if(mode!==2)pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.key==='ArrowUp'?.1:e.key==='ArrowDown'?-.1:0)));const delta=e.key==='-'?100:['+','='].includes(e.key)?-100:0;if(delta)zoom(delta,e.timeStamp??performance.now());});
   canvas.addEventListener('keyup',e=>{if(['+','=','-'].includes(e.key))zoomDetents.release();});
-  canvas.addEventListener('webglcontextlost',()=>{contextLost=true;mirrorPainted=false;reportLoss();});
+  canvas.addEventListener('webglcontextlost',()=>{contextLost=true;mirrorPainted=false;reportLoss();
+    // Nothing can draw again until reload; do not leave the wearer in a dead
+    // session waiting for someone to click Exit VR on the desktop.
+    const current=session;if(current)try{current.end()?.catch?.(()=>{});}catch{}
+    vrButtonSync?.();});
   requestAnimationFrame(draw);
   function setMode(next){
     if(mode===next)return;
     endPointer();dragSource=null;viewDrag.reset();zoomDetents.reset();lastWheelTime=null;
-    if(next===2)flatView.recenter();mode=next;
+    if(next===2)flatView.recenter();mode=next;canvas.classList?.toggle('flat-view',next===2);
   }
   const api={setSource(next,{projection='equirectangular'}={}){
       stereoFlat=false;planarEyes=null;source=next;setMode(projection==='flat'?2:0);dirty=true;stabilization=quaternionMatrix(IDENTITY_QUATERNION);
@@ -303,8 +319,10 @@ export function createRenderer(canvas) {
           try{await gl.makeXRCompatible();}finally{requireContext();}
           if(ended)return;
           const ref=await next.requestReferenceSpace('local');
-          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           if(ended)return;
+          // The loss handler can only end a session once setup has finished.
+          requireContext();
+          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           next.updateRenderState({baseLayer:new XRWebGLLayer(next,gl)});
           referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);resetHeading=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
           if(desktopMirror)mirrorChanged();
@@ -319,21 +337,27 @@ export function createRenderer(canvas) {
           throw error;
         }
       })();
-      xrTransition=operation;
-      try{return await operation;}finally{if(xrTransition===operation)xrTransition=null;}
+      xrTransition=operation;vrButtonSync?.();
+      try{return await operation;}finally{if(xrTransition===operation)xrTransition=null;vrButtonSync?.();}
     }
   };
   const vr=document.getElementById('vr');if(vr){
     let supported=true,busy=false,checks=0;
-    // During a session this is the Exit VR button: never disable it for lack of support.
-    const syncButton=()=>{vr.textContent=session?'Exit VR':'Enter VR';vr.disabled=busy||(!supported&&!session);};
+    // Preserve manual exit if headset support changes or automatic exit fails.
+    const syncButton=()=>{
+      const lost=isLost();
+      vr.textContent=session?'Exit VR':'Enter VR';
+      vr.disabled=busy||!!xrTransition||(!session&&(lost||!supported));
+      vr.title=session?'Exit immersive headset view':lost?CONTEXT_LOST:supported?'Enter immersive headset view':'No immersive VR device detected';
+    };
+    vrButtonSync=syncButton;
     async function checkSupport(){
       const check=++checks;
       try{
         const ok=await navigator.xr.isSessionSupported('immersive-vr');
         if(check!==checks)return;
-        supported=ok;vr.title=ok?'Enter immersive headset view':'No immersive VR device detected';syncButton();
-      }catch{/* Keep the last known answer; entering VR reports its own errors. */}
+        supported=ok;syncButton();
+      }catch{if(check===checks)syncButton();/* Keep the last known answer; entering VR reports its own errors. */}
     }
     // A headset can connect after the page loads, for example when Quest Link starts.
     if(navigator.xr){checkSupport();navigator.xr.addEventListener?.('devicechange',checkSupport);}

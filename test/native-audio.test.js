@@ -251,3 +251,8 @@ test('failure reasons never carry a file name or path',async()=>{
   const m=movie();m.read=()=>Promise.reject(error);const a=await create(m);await a.unlock();await settle();assert.equal(a.state.reason,`Spatial audio failed (${text}).`);
  });
 });
+test('several undecodable AAC tracks report the browser limitation once',async()=>harness(async({create})=>{
+ const a=await create(movie([track({kind:'aac'}),track({kind:'aac',inputIndex:3})]));
+ assert.equal(a.available,false);assert.equal(a.state.reason,'This browser cannot decode AAC audio.');
+ assert.deepEqual(a.getDiagnostics().issues,['This browser cannot decode AAC audio.']);
+},{supported:false}));

@@ -4,13 +4,14 @@ import {createChunkedInput} from '../src/chunked-input.js';
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const bytes=(offset,size)=>Uint8Array.from({length:size},(_,i)=>(offset+i)%251);
-function source(size=256,{deferred=false,failAt=-1,truncateAt=-1}={}){
+function source(size=256,{deferred=false,failAt=-1,failOnceAt=-1,truncateAt=-1}={}){
+ let failedOnce=false;
  const calls=[],pending=[];
  return {size,calls,pending,slice(start,end){
   assert.ok(start>=0&&end<=size&&end>start,'read stays inside file');
   calls.push([start,end]);
   return {arrayBuffer(){
-   const produce=()=>{if(start===failAt)throw new Error('Synthetic storage failure');return bytes(start,end-start-(start===truncateAt?1:0)).buffer;};
+   const produce=()=>{if(start===failAt||(start===failOnceAt&&!failedOnce)){failedOnce=true;throw new Error('Synthetic storage failure');}return bytes(start,end-start-(start===truncateAt?1:0)).buffer;};
    if(!deferred)return Promise.resolve().then(produce);
    return new Promise((resolve,reject)=>pending.push(()=>{try{resolve(produce());}catch(error){reject(error);}}));
   }};
@@ -116,15 +117,72 @@ test('truncated foreground windows reject rather than returning partial samples'
  try{await assert.rejects(input.read({offset:0,size:4},0),/truncat/i);}finally{input.close();}
 });
 
-test('speculative storage failure is observed only when its window is demanded',async()=>{
+test('speculative storage failure is retried on demand and only then reported',async()=>{
  const file=source(128,{failAt:64}),tracks=[{samples:[{offset:0,size:4},{offset:64,size:4}]}];
  const input=createChunkedInput(file,{chunkBytes:16,tracks});
  try{
   assert.deepEqual(await input.read(tracks[0].samples[0],0,0),bytes(0,4));await tick();
-  assert.ok(file.calls.some(([start])=>start===64));
+  assert.equal(file.calls.filter(([start])=>start===64).length,1,'speculative read attempted once, not in a retry loop');
   await assert.rejects(input.read(tracks[0].samples[1],0,1),/storage failure/);
+  assert.equal(file.calls.filter(([start])=>start===64).length,2,'demand retries the physical read before reporting');
   bounded(input);
  }finally{input.close();}
+});
+
+test('transient speculative storage failure does not poison the demanded window',async()=>{
+ const file=source(128,{failOnceAt:64}),tracks=[{samples:[{offset:0,size:4},{offset:64,size:4}]}];
+ const input=createChunkedInput(file,{chunkBytes:16,tracks});
+ try{
+  assert.deepEqual(await input.read(tracks[0].samples[0],0,0),bytes(0,4));await tick();
+  assert.deepEqual(await input.read(tracks[0].samples[1],0,1),bytes(64,4));
+  assert.equal(file.calls.filter(([start])=>start===64).length,2);
+  bounded(input);
+ }finally{input.close();}
+});
+
+for(const persistent of [false,true])test(`two readers joining a pending prefetch share one retry after a ${persistent?'persistent':'transient'} failure`,{timeout:3000},async()=>{
+ const file=source(32,{deferred:true,...(persistent?{failAt:16}:{failOnceAt:16})});
+ const input=createChunkedInput(file,{chunkBytes:16});
+ try{
+  const first=input.read({offset:0,size:4},0);
+  await tick();file.pending.shift()();await first;
+  // The first reader has already copied part of its sample when the prefetch fails.
+  const results=Promise.allSettled([input.read({offset:14,size:8},0),input.read({offset:24,size:4},1)]);
+  await tick();file.finish();await tick();
+  assert.deepEqual(file.calls,[[0,16],[16,32],[16,32]]);
+  const d=input.getDiagnostics();
+  assert.equal(d.prefetchReadOperations,1);assert.equal(d.readOperations,3);
+  assert.equal(d.activeReads,1);assert.equal(d.reservedBytes,32);assert.equal(d.maxReservedBytes,32);
+  file.finish();
+  const outcomes=await results;
+  if(persistent){
+   for(const result of outcomes){assert.equal(result.status,'rejected');assert.match(result.reason.message,/storage failure/);}
+  }else{
+   assert.deepEqual(outcomes.map(result=>result.value),[bytes(14,8),bytes(24,4)]);
+  }
+  assert.equal(input.getDiagnostics().activeReads,0);assert.equal(input.getDiagnostics().reservedBytes,persistent?16:32);
+  assert.equal(file.calls.length,3,'a failed demand retry must reach both readers without another attempt');
+ }finally{input.close();file.finish();await tick();assert.equal(input.getDiagnostics().reservedBytes,0);}
+});
+
+test('canceling the only reader of a pending prefetch leaves the retry for a later demand',async()=>{
+ const file=source(32,{deferred:true,failOnceAt:16}),input=createChunkedInput(file,{chunkBytes:16});
+ try{
+  const first=input.read({offset:0,size:4},0);
+  await tick();file.pending.shift()();await first;
+  const canceled=input.read({offset:16,size:4},1);
+  input.cancelTrack(1);await assert.rejects(canceled,{name:'AbortError'});
+  file.finish();await tick();
+  assert.equal(file.calls.length,2);assert.equal(input.getDiagnostics().reservedBytes,16);
+  // A second reader can also cancel after the failure but before the retry
+  // starts. Track 0 still wants the chunk for lookahead, which must wait.
+  const late=input.read({offset:16,size:4},1);
+  input.cancelTrack(1);await assert.rejects(late,{name:'AbortError'});await tick();
+  assert.equal(file.calls.length,2);
+  const next=input.read({offset:16,size:4},0);
+  await tick();file.finish();assert.deepEqual(await next,bytes(16,4));
+  assert.equal(file.calls.length,3);assert.equal(input.getDiagnostics().canceledReads,2);
+ }finally{input.close();file.finish();await tick();}
 });
 
 test('synthetic 1200 MiB file is read selectively without whole-file allocation',async()=>{

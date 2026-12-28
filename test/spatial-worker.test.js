@@ -6,11 +6,11 @@ import {yuvLayout} from '../src/spatial/yuv-color.mjs';
 
 // Runs the worker's message handler with a stand-in for the WebAssembly decoder.
 // `results` lists what each _sp_next() returns; a string is a decoder failure.
-async function run(results,{openError=null}={}){
+async function run(results,{openError=null,fps=30}={}){
  const messages=[];let error='',closed=0,time=0;
  const core={FS:{mkdir(){},mount(){}},WORKERFS:{},HEAPU8:new Uint8Array(4096),UTF8ToString:text=>text,_sp_error:()=>error,
   _sp_open(){if(openError)error=openError;return openError?-1:0;},_sp_next(){const next=results.shift();if(typeof next==='string'){error=next;return -1;}return next;},
-  _sp_fps:()=>30,_sp_width:()=>2,_sp_height:()=>2,_sp_planar:()=>0,_sp_color:()=>0,_sp_eye:eye=>64+eye*64,_sp_time:()=>time++/30,_sp_demux_ms:()=>0,_sp_convert_ms:()=>0,_sp_close(){}};
+  _sp_fps:()=>fps,_sp_width:()=>2,_sp_height:()=>2,_sp_planar:()=>0,_sp_color:()=>0,_sp_eye:eye=>64+eye*64,_sp_time:()=>time++/30,_sp_demux_ms:()=>0,_sp_convert_ms:()=>0,_sp_close(){}};
  const source=readFileSync(new URL('../src/spatial/decoder-worker.mjs',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/^async function loadCore[\s\S]*?^}\n/m,'');
  const self={postMessage:message=>messages.push(message),close:()=>closed++};
  vm.runInNewContext(source,{self,performance,yuvLayout,loadCore:async()=>core});
@@ -37,4 +37,8 @@ test('other failures, and any failure after a good pair, keep the original decod
  const late='Submitting HEVC packet: Invalid data found when processing input',{messages}=await run([1,late]);
  assert.deepEqual(messages.map(m=>m.type),['opened','frames','error']);assert.equal(messages[1].list.length,1);assert.equal(messages[2].message,late);
  assert.equal((await run([],{openError:'No HEVC video track: Stream not found'})).last.message,'No HEVC video track: Stream not found');
+});
+test('a non-finite or non-positive frame rate is reported as unknown, not Infinity fps',async()=>{
+ for(const fps of [Infinity,NaN,0,-30])assert.equal((await run([],{fps})).messages[0].fps,null,String(fps));
+ assert.equal((await run([],{fps:29.97})).messages[0].fps,29.97);
 });
