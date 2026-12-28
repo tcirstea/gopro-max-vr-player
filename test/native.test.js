@@ -82,6 +82,14 @@ test('seeking while playing rebuffers and stale decoder output is closed',async(
   p.pause();assert.equal(p.getDiagnostics().state.buffering,false);
  });
 });
+test('a paused seek to the end shows the final pair, then the first Play replays from zero',async()=>{
+ await delayedHarness(async({p,decoders,presented,tick,settle})=>{
+  p.seek(p.duration);
+  for(let i=0;i<10&&!presented.length;i++){await settle();decoders.slice(-2).forEach(d=>d.emit());tick(i);}
+  assert.equal(p.playing,false);assert.equal(presented.at(-1),3960000);
+  p.play();assert.equal(p.playing,true);assert.equal(p.currentTime,0);
+ });
+});
 test('batched decode drains to actual final pair, then replay starts from zero',async()=>{
  await delayedHarness(async({p,decoders,presented,tick,settle})=>{
   p.play();

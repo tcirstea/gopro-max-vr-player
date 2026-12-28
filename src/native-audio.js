@@ -1,4 +1,4 @@
-import {createSpatialAudio} from './spatial-audio.js';
+import {createSpatialAudio,listenerOrientation} from './spatial-audio.js';
 const DECODE_AHEAD=1, MAX_PENDING=24, SCHEDULE_AHEAD=.15, START_DELAY=.02;
 // Browsers round a slice's end up, or to the nearest frame. A quarter frame early
 // yields exactly the intended frames either way; a rounding error late adds one.
@@ -27,25 +27,34 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  const flat=tracks.find(t=>t.mode==='stereo')||tracks.find(t=>t.mode==='mono'),hasSpatial=tracks.some(t=>t.mode==='ambisonic');
  // Why a kind of audio is missing from this clip, known before playback starts.
  const missing=flat&&hasSpatial?null:issues.join(' ')||(!tracks.length?'This clip has no audio track.':hasSpatial?null:'This clip has no spatial audio track.');
- let failures=[],fallback=false,selected=flat||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,rotation=null;
- let anchor=null,scheduledEnd=0;const sources=new Set();
- const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,maxQueuedBuffers:0,maxPending:0};
+ let failures=[],fallback=false,selected=flat||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,orientation=null;
+ let anchor=null,scheduledEnd=0,resumeRequest=0,stalledSince=null,drainedEnd=0;const sources=new Set();
+ const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,stallRecoveries:0,maxQueuedBuffers:0,maxPending:0};
  const state=()=>({available:!!selected&&!failed&&!closed,mode:selected?.mode||'unavailable',modes:tracks.map(t=>t.mode),muted,volume,contextState:context?.state||'not-started',failed,fallback,reason:failures.join(' ')||missing,spatialMetadata:selected?.spatial?{order:1,ordering:'ACN',normalization:'SN3D'}:null});
  function stop(){for(const s of sources){try{s.stop();}catch{}s.disconnect();}sources.clear();anchor=null;scheduledEnd=time;}
  function closeDecoder(){if(decoder&&decoder.state!=='closed')decoder.close();decoder=null;}
- function fail(error){
+ function releaseTrack(){
+  movie.cancelTrack?.(selected.inputIndex);
+  spatial?.close();spatial=null;
+ }
+ function fail(error,allowFallback=true){
   if(closed||failed)return;
   const wasSpatial=selected.mode==='ambisonic';failures.push(`${wasSpatial?'Spatial':selected.mode==='mono'?'Mono':'Stereo'} audio failed (${technical(error)}).`);
   // Spatial falls back to stereo or mono, never the reverse, so this ends.
-  fallback=wasSpatial&&!!flat;
-  if(fallback){const at=clock();spatial?.close();spatial=null;selected=flat;seek(at);}
+  fallback=allowFallback&&wasSpatial&&!!flat;
+  const at=clock();releaseTrack();
+  if(fallback){selected=flat;seek(at);}
   else{failed=true;stop();closeDecoder();queue=[];inputs=[];}
   onChange();
+ }
+ function startSpatial(){
+  spatial=createSpatialAudio(context,gain);
+  if(orientation)spatial.setListenerOrientation(orientation);
  }
  function ensureContext(){
   if(context)return;
   context=new Context({latencyHint:'interactive',sampleRate:selected.sampleRate});gain=context.createGain();gain.gain.value=muted?0:volume;gain.connect(context.destination);
-  if(selected.mode==='ambisonic'){spatial=createSpatialAudio(context,gain);if(rotation)spatial.setViewRotation(rotation);}
+  if(selected.mode==='ambisonic')startSpatial();
  }
  function push(planes,start,sampleRate){
   if(!planes.length||!planes[0].length)return;
@@ -57,6 +66,7 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   decoder=new AudioDecoder({output(data){
    if(g!==generation||closed||failed){data.close();return;}
    // An output also settles any earlier input the decoder dropped without a word.
+   stalledSince=null;
    do inputs.shift();while(inputs[0]<data.timestamp+1000);
    try{if(data.numberOfChannels!==selected.channels||data.sampleRate!==selected.sampleRate)throw new Error('Unexpected decoded audio format.');const planes=Array.from({length:data.numberOfChannels},(_,c)=>{const p=new Float32Array(data.numberOfFrames);data.copyTo(p,{planeIndex:c,format:'f32-planar'});return p;});push(planes,data.timestamp/1e6,data.sampleRate);}catch(error){fail(error);}finally{data.close();}pump(g);
   },error(error){if(g===generation)fail(error);}});decoder.configure(selected.config);decoder.ondequeue=()=>pump(g);
@@ -71,24 +81,46 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
     if(track.kind==='aac'){inputs.push(sample.timestamp);stats.maxPending=Math.max(stats.maxPending,inputs.length);decoder.decode(new EncodedAudioChunk({type:'key',timestamp:sample.timestamp,duration:sample.duration,data:bytes}));}
     else push(pcm32ToPlanes(bytes,track.channels,sample.frames),sample.timestamp/1e6,track.sampleRate);
    }
-   if(index===selected.samples.length&&!done&&g===generation&&!closed&&!failed){if(decoder)await decoder.flush();if(g===generation)done=true;}
+   if(index===selected.samples.length&&!done&&g===generation&&!closed&&!failed){if(decoder)await decoder.flush();if(g===generation){inputs=[];done=true;}}
   }catch(error){if(g===generation)fail(error);}finally{if(g===generation)reading=false;}})();
  }
  function seek(seconds){
   if(closed)return;generation++;stop();closeDecoder();queue=[];inputs=[];reading=false;done=false;time=seconds;scheduledEnd=seconds;
+  stalledSince=null;drainedEnd=0;
   if(!selected||failed)return;
   let low=0,high=selected.samples.length;while(low<high){const mid=(low+high)>>1;if((selected.samples[mid].timestamp+selected.samples[mid].duration)/1e6<=time)low=mid+1;else high=mid;}index=Math.max(0,low-(selected.kind==='aac'?2:0));
   if(context){try{configure(generation);pump();}catch(error){fail(error);}}
+ }
+ // The decoder accepted a full batch but produced no more output. Wait for
+ // flush() to deliver delayed frames before counting the missing ones as silence.
+ async function drainStalledAudio(g){
+  reading=true;stalledSince=null;
+  try{
+   await decoder.flush();
+   if(g!==generation||closed||failed)return;
+   inputs=[];
+   drainedEnd=selected.samples[index].timestamp/1e6;
+   stats.stallRecoveries++;
+  }catch(error){if(g===generation)fail(error);}
+  finally{if(g===generation)reading=false;}
+  pump(g);
  }
  function readyEnd(at=time){
   if(!selected||failed||at>=selected.duration-.000002)return movie.duration; // Preserve the full video when its audio track is shorter.
   // Audio is decoded in order, so anything missing before the last queued buffer,
   // or anywhere once decoding is done, never arrives. It is silence, not a stall.
-  return done?movie.duration:Math.min(movie.duration,Math.max(at,selected.samples[0]?.timestamp/1e6||0,queue.at(-1)?.end||0));
+  const end=done?movie.duration:Math.min(movie.duration,Math.max(at,drainedEnd,selected.samples[0]?.timestamp/1e6||0,queue.at(-1)?.end||0));
+  // During buffering the player polls readiness without scheduling sources.
+  // Leave normal backpressure alone until a whole scheduling window has passed.
+  if(!closed&&!reading&&decoder?.decodeQueueSize===0&&inputs.length===MAX_PENDING&&end<Math.min(at+SCHEDULE_AHEAD,movie.duration)){
+   stalledSince??=context.currentTime;
+   if(context.currentTime-stalledSince>=SCHEDULE_AHEAD)void drainStalledAudio(generation);
+  }else stalledSince=null;
+  return end;
  }
  function clock(){if(!anchor)return time;return Math.min(scheduledEnd,anchor.media+Math.max(0,context.currentTime-anchor.context));}
  function pause(at=clock()){time=at;stop();return time;}
- function schedule(at,videoEnd){
+ function scheduleBuffers(at,videoEnd){
   if(closed)return;
   time=at;
   while(queue.length&&queue[0].end<=time+.000001)queue.shift();pump();
@@ -116,19 +148,51 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   // the clock would stop there and playback would never end.
   scheduledEnd=Math.max(scheduledEnd,limit);
  }
- async function unlock(){
+ async function unlock(recovering=false){
   if(!selected||failed||closed)return;
   try{ensureContext();if(!decoder&&!queue.length&&!done){configure(generation);pump();}}
-  catch(error){fail(error);if(failed)throw new Error(`Audio could not start: ${error.message}`);return unlock();}
-  try{await context.resume();if(!closed)onChange();}catch(error){throw new Error(`Audio could not start: ${error.message}`);}
+  catch(error){
+   fail(error);if(!failed)return unlock(recovering);
+   if(!recovering)throw new Error(`Audio could not start: ${error.message}`);
+   return;
+  }
+  // A seek replaces the decoder, but the device request still applies.
+  // Only a newer resume() supersedes it.
+  const request=++resumeRequest;
+  try{await context.resume();}catch(error){
+   if(!recovering)throw new Error(`Audio could not start: ${error.message}`);
+   if(request===resumeRequest&&context.state!=='running')fail(error,false);
+   return;
+  }
+  if(!closed)onChange();
  }
  return {
   get available(){return !!selected&&!failed&&!closed;},get state(){return state();},get ready(){return !!context&&context.state==='running';},
-  unlock,seek,readyEnd,clock,schedule,pause,
+  unlock,seek,readyEnd,clock,pause,
+  // Both methods run in the render loop. A device error here must not
+  // interrupt animation or leave the old spatial graph connected.
+  schedule(at,videoEnd){try{scheduleBuffers(at,videoEnd);}catch(error){fail(error);}},
+  setViewRotation(value){
+   if(closed||!hasSpatial||value==null)return;
+   // Keep the last valid axes even before Play or while using stereo.
+   // A bad tracking frame is transient. A failed Web Audio write needs fallback.
+   try{orientation=listenerOrientation(value);}catch{return;}
+   try{spatial?.setListenerOrientation(orientation);}catch(error){fail(error);}
+  },
   setMuted(value){muted=!!value;if(gain)gain.gain.setValueAtTime(muted?0:volume,context.currentTime);onChange();},
   setVolume(value){if(closed||!Number.isFinite(value))return;volume=Math.max(0,Math.min(1,value));if(gain)gain.gain.setValueAtTime(muted?0:volume,context.currentTime);onChange();},
-  setViewRotation(value){rotation=value;spatial?.setViewRotation(value);},
-  select(mode,at){const next=tracks.find(t=>t.mode===mode);if(!next||closed)return false;stop();spatial?.close();spatial=null;selected=next;failed=fallback=false;failures=[];try{if(context&&selected.mode==='ambisonic'){spatial=createSpatialAudio(context,gain);if(rotation)spatial.setViewRotation(rotation);}seek(at);}catch(error){time=at;fail(error);}onChange();return !failed;},
+  select(mode,at,playing=false){
+   const next=tracks.find(t=>t.mode===mode);if(!next||closed)return false;
+   stop();releaseTrack();selected=next;failed=fallback=false;failures=[];
+   try{
+    if(context&&selected.mode==='ambisonic')startSpatial();
+    seek(at);
+   }catch(error){time=at;fail(error);}
+   // A failed startup may have left the video playing silently. Retry from
+   // the user's mode selection. A refused device resume affects both modes.
+   if(playing&&!failed&&context?.state!=='running')void unlock(true);
+   onChange();return !failed;
+  },
   getDiagnostics(){return {...state(),issues,sampleRate:selected?.sampleRate||null,channels:selected?.channels||null,queuedBuffers:queue.length,pending:inputs.length,scheduledEnd,clock:clock(),done,...stats};},
   close(){if(closed)return;closed=true;generation++;stop();closeDecoder();queue=[];spatial?.close();gain?.disconnect();if(context)context.close().catch(()=>{});}
  };

@@ -3,14 +3,22 @@ import assert from 'node:assert/strict';
 import {createNativePlayer} from '../src/native-player.js';
 const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const words=(...v)=>{const b=Buffer.alloc(v.length*4);v.forEach((x,i)=>b.writeUInt32BE(x,i*4));return b;};
-function fixture({video=[[[100,40]],[[100,40]]]}={}){
+function fixture({video=[[[100,40]],[[100,40]]],spatial=false}={}){
  const count=100,hvcc=Buffer.alloc(23);hvcc[0]=1;hvcc[1]=1;hvcc[2]=0x60;hvcc[12]=153;
  function track(audio,runs=[[100,40]]){const count=runs.reduce((n,[c])=>n+c,0),h=Buffer.alloc(12);h.write(audio?'soun':'vide',8);const entry=Buffer.alloc(audio?28:78);let desc;
   if(audio){entry.writeUInt16BE(2,16);entry.writeUInt32BE(48000*65536,24);const asc=Buffer.from([5,2,0x11,0x90]);const dc=Buffer.concat([Buffer.from([0x40,0x15]),Buffer.alloc(11),asc]);const es=Buffer.concat([Buffer.from([0,1,0,4,dc.length]),dc]);desc=box('mp4a',entry,box('esds',words(0),Buffer.from([3,es.length]),es));}
   else{entry.writeUInt16BE(4096,24);entry.writeUInt16BE(1344,26);desc=box('hvc1',entry,box('hvcC',hvcc));}
   return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000,runs.reduce((n,[c,d])=>n+c*d,0))),box('minf',box('stbl',box('stsd',words(0,1),desc),box('stsz',words(0,1,count)),box('stts',words(0,runs.length,...runs.flat())),box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,8))))));
  }
- return new File([box('mdat',Buffer.alloc(count)),box('moov',...video.map(runs=>track(false,runs)),track(true))],'private.360');
+ const extra=[],pcmFrames=spatial?12000:0;
+ if(spatial){
+  const h=Buffer.alloc(12),entry=Buffer.alloc(44);h.write('soun',8);entry.writeUInt16BE(1,8);entry.writeUInt16BE(4,16);entry.writeUInt32BE(48000*65536,24);
+  const sa3d=box('SA3D',Buffer.alloc(2),words(1),Buffer.alloc(2),words(4,0,1,2,3));
+  const desc=box('in32',entry,box('wave',box('enda',Buffer.from([0,1]))),sa3d);
+  const table=box('stbl',box('stsd',words(0,1),desc),box('stsz',words(0,16,pcmFrames)),box('stts',words(0,1,pcmFrames,1)),box('stsc',words(0,1,1,pcmFrames,1)),box('stco',words(0,1,8+count)));
+  extra.push(box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,48000,pcmFrames)),box('minf',table))));
+ }
+ return new File([box('mdat',Buffer.alloc(count+pcmFrames*16)),box('moov',...video.map(runs=>track(false,runs)),track(true),...extra)],'private.360');
 }
 async function harness(run,{manual=false,file=fixture()}={}){
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','AudioContext','AudioDecoder','EncodedAudioChunk','requestAnimationFrame','cancelAnimationFrame'];const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
@@ -89,6 +97,55 @@ test('live native position samples the audio clock between render frames',async(
  });
 });
 
+test('switching to spatial and back follows the live clock without restarting either video decoder',async()=>{
+ await harness(async({player,videos,contexts,sources,tick,settle})=>{
+  videos.forEach(v=>v.emit(8));await settle();tick(0);await player.play();await settle();tick(1);
+  const ctx=contexts[0],node=()=>({connect(){},disconnect(){},setPosition(){},setOrientation(){},frequency:{},Q:{},threshold:{},knee:{},ratio:{},attack:{},release:{}});
+  Object.assign(ctx,{listener:node(),createPanner:node,createBiquadFilter:node,createChannelSplitter:node,createDynamicsCompressor:node});
+  const old=sources.slice(),seeks=player.getDiagnostics().counters.seeks;
+  ctx.currentTime=.08;
+  player.setAudioMode('ambisonic');
+  assert.equal(player.audioState.mode,'ambisonic');assert.ok(old.every(s=>s.stopped));
+  assert.ok(Math.abs(player.currentTime-.06)<1e-7);
+  await settle();tick(81);
+  assert.equal(sources[old.length].buffer.numberOfChannels,4);assert.equal(sources[old.length].offset,.06);
+  ctx.currentTime=.14;
+  player.setAudioMode('stereo');await settle();tick(141);
+  assert.ok(Math.abs(player.currentTime-.10)<1e-7);assert.equal(sources.at(-1).buffer.numberOfChannels,2);
+  assert.equal(player.getDiagnostics().counters.seeks,seeks);assert.equal(videos.length,2);assert.ok(videos.every(v=>v.state==='configured'));
+ },{file:fixture({spatial:true})});
+});
+
+test('an unusable audio decoder at startup leaves video playable and can be retried while playing',async()=>{
+ await harness(async({player,videos,contexts,sources,tick,settle})=>{
+  videos.forEach(v=>v.emit(8));await settle();tick(0);
+  const configure=AudioDecoder.prototype.configure;
+  AudioDecoder.prototype.configure=()=>{throw Error('audio decoder unavailable');};
+  await player.play();tick(1);tick(81);
+  assert.equal(player.playing,true);assert.equal(player.audioState.available,false);
+  assert.ok(Math.abs(player.currentTime-.08)<1e-7);assert.match(player.audioState.reason,/decoder unavailable/);
+  AudioDecoder.prototype.configure=configure;
+  player.setAudioMode('stereo');await settle();tick(82);contexts[0].currentTime=.08;tick(162);
+  assert.equal(player.audioState.available,true);assert.ok(sources.length);assert.ok(player.currentTime>.08);
+ });
+});
+
+test('a refused Play reports the device error, but refusing a switch during playback cannot strand video',async()=>{
+ await harness(async({player,videos,contexts,tick,settle})=>{
+  videos.forEach(v=>v.emit(8));await settle();tick(0);
+  const resume=AudioContext.prototype.resume;
+  AudioContext.prototype.resume=async()=>{throw Error('device denied');};
+  await assert.rejects(player.play(),/device denied/);assert.equal(player.playing,false);
+  AudioContext.prototype.resume=resume;
+  await player.play();await settle();tick(1);contexts[0].currentTime=.08;
+  let reject;contexts[0].state='suspended';contexts[0].resume=()=>new Promise((_,refuse)=>reject=refuse);
+  player.setAudioMode('stereo');player.seek(.5);reject(Error('device denied'));await settle();
+  assert.equal(player.audioState.available,false);assert.equal(player.playing,true);
+  videos.slice(-2).forEach(v=>v.emit(Infinity));await settle();tick(82);tick(152);
+  assert.ok(player.currentTime>.50);
+ });
+});
+
 // Hold the audio device's start-up open, as a real AudioContext.resume() can.
 function deferResume(){let release;AudioContext.prototype.resume=function(){return new Promise(resolve=>{release=()=>{this.state='running';resolve();};});};return async pending=>{release();await pending;};}
 const decodeAll=async(videos,settle)=>{for(let i=0;i<10;i++){videos.slice(-2).forEach(v=>v.emit(Infinity));await settle();}};
@@ -101,7 +158,7 @@ for(const [name,act,expected] of [['a seek',p=>p.seek(1),1],['a backward seek af
   assert.ok(player.currentTime>expected,'the clock runs from the new position');
  });
 });
-for(const [name,act] of [['pause',p=>p.pause()],['seek then pause',p=>{p.seek(1);p.pause();}],['close',p=>p.close()],['decoder failure',(p,videos)=>videos[0].o.error(new Error('Decode failed'))]])test(`${name} while Play waits for the audio device cancels the play request`,async()=>{
+for(const [name,act] of [['pause',p=>p.pause()],['seek then pause',p=>{p.seek(1);p.pause();}],['seek to the end',p=>p.seek(p.duration)],['close',p=>p.close()],['decoder failure',(p,videos)=>videos[0].o.error(new Error('Decode failed'))]])test(`${name} while Play waits for the audio device cancels the play request`,async()=>{
  await harness(async({player,videos,tick,settle})=>{
   videos.forEach(v=>v.emit());await settle();tick(0);const release=deferResume(),pending=player.play();
   act(player,videos);await release(pending);await settle();assert.equal(player.playing,false);

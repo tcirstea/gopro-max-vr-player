@@ -362,3 +362,22 @@ Code review of the whole player, prompted by spatial headphones not working for 
 **Still to check on real devices:** spatial headphones with an original `.360` clip (level against stereo, left/right, turning the head, hiss from the raised treble); whether the camera records its spatial track more quietly than stereo; the one-second limit for telemetry that ends early; Reset view with the headset off and the headset's own recenter through Quest Link.
 
 **Known and left alone:** video is not delayed to match headphone latency, which Bluetooth makes noticeable; audio follows the image correction (IORI) as well as camera motion; panorama zoom may not fuse on headsets with angled displays; a seek discards a chunk that is still loading.
+
+## Playback follow-up (2026-12-27)
+
+The review started at the merge of PR #1. The baseline passed 492 tests. After the fixes, all 509 tests passed on Node 24.24.0. Syntax checks on the changed JavaScript files and Git whitespace checks also passed.
+
+- **Spatial headphones.** With synthetic dual-track audio and mocked browser APIs, switching modes between render frames kept the live audio position and both video decoders. Switching back while a file read was pending preserved the shared video read. Tests also covered listener and scheduling failures, audio startup errors and retry.
+- **AAC.** A full batch of missing decoder output could leave playback waiting indefinitely. Tests covered consecutive losses during startup and playback, delayed output during a flush, and seeking while a flush was pending.
+- **Playback controls.** Tests covered canceling a pending Play from VR, ignoring stale playback errors, stopping at the end of a native playlist, replaying on the first press, and disabling playback when a seek and its recovery both fail.
+- **Rendering and diagnostics.** Simulated graphics context loss stopped active and pending media until reload. A failed browser video texture upload stopped the clip and left playlist navigation available. Synthetic local read errors no longer exposed their paths in stabilization diagnostics.
+
+Offline checks on original MAX clips exercised both input strategies. With simulated Web Audio scheduling, all four spatial channels matched the corresponding FFmpeg samples up to the common video endpoint. A separate run used real file reads, sample tables and stabilization with mocked video and AAC decoders. Both clips reached the end through repeated mode switches. An independent headphone model produced the expected left/right response to a simulated head turn with a known front source.
+
+This pass did not test real browser playback, GPU rendering, device latency or headphone localization in a headset. For a listening check, use headphones, uncheck **Muted** and choose **Experimental settings → Native audio type → Spatial headphones**. Turn left and right past a distinct front sound. The sound should shift toward the opposite ear while staying with its source in the picture. Repeat in **Stereo audio** to check that the sound stays fixed relative to your head.
+
+### Pose handling and diagnostics
+
+All 512 tests passed on Node 24.24.0 after the review updates. Synthetic tests exercised invalid rotations before Play, during spatial playback and while stereo was active. The listener held the last valid direction and followed the next valid pose. Simulated Web Audio write failures still triggered fallback.
+
+The diagnostics tests counted two completed AAC recoveries for two batches of lost packets. Normal end-of-track flushes and a recovery canceled by seeking counted zero. The saved JSON retained the count. Truncated MP4 headers, sample windows and chunks produced distinct stabilization reasons. Reader messages containing filenames remained private, including messages that began with a known error. These checks used mocked browser APIs.

@@ -40,12 +40,32 @@ export function telemetrySamples(v,fileSize){
  if(candidates.length>1)throw new Error('Multiple GPMF tracks are unsupported.');return candidates[0]||null;
 }
 function indexAt(samples,timestamp){let lo=0,hi=samples.length;while(lo<hi){const mid=(lo+hi)>>1;if(samples[mid].timestamp<=timestamp)lo=mid+1;else hi=mid;}return Math.max(0,lo-1);}
+// Keep only exact, fixed messages from readMovie and the shared input readers.
+// A browser error may append a private path even after a familiar prefix.
+const SAFE_READ_ERRORS=new Set([
+ 'Truncated MP4 box header.','Truncated extended MP4 box.','Invalid MP4 box size.',
+ 'Too many top-level MP4 boxes.','Truncated MP4 container.',
+ 'Metadata exceeds the safe 16 MiB inspection limit.',
+ 'No MP4 movie metadata found. Select an MP4 or GoPro .360 file.',
+ 'Truncated video sample read window.','Truncated video input chunk.',
+ 'Local video input is closed.','Invalid video track index.',
+ 'Sample points outside the local file or exceeds the safety limit.',
+ 'A video track already has a pending sample read.','Sample exceeds the chunk buffer safety limit.'
+]);
+async function readTelemetry(read){
+ try{return await read();}
+ catch(error){
+  if(error?.name==='AbortError')throw new DOMException('Telemetry read canceled.','AbortError');
+  const message=error?.message;
+  throw new Error(SAFE_READ_ERRORS.has(message)?message:'Could not read local telemetry.');
+ }
+}
 export async function createMaxStabilization(file,videoSamples,readSample=async sample=>new Uint8Array(await file.slice(sample.offset,sample.offset+sample.size).arrayBuffer()),metadata){
  let closed=false,enabled=true,status='ready',reason=null,packets=null,base=null,reference=null,initial=null,tail=0,generation=0;
  const cache=new Map(),pending=new Map(),stats={packetsRead:0,bytesRead:0,readMilliseconds:0,maxReadMilliseconds:0,preparedFrames:0,heldTailFrames:0,nonIdentityImageSamples:0};
  const disable=error=>{enabled=false;status='unavailable';reason=error.message;cache.clear();};
  const check=g=>{if(closed||g!==generation)throw new DOMException('Stabilization preparation was canceled.','AbortError');};
- try{if(metadata?.error)throw metadata.error;packets=metadata?metadata.samples:telemetrySamples((await readMovie(file)).moov,file.size);if(!packets){status='absent';enabled=false;}if(!videoSamples?.length)throw new Error('No video frame timeline.');}catch(error){disable(error);}
+ try{if(metadata?.error)throw metadata.error;packets=metadata?metadata.samples:telemetrySamples((await readTelemetry(()=>readMovie(file))).moov,file.size);if(!packets){status='absent';enabled=false;}if(!videoSamples?.length)throw new Error('No video frame timeline.');}catch(error){disable(error);}
  async function packet(index,g){
   check(g);
   if(cache.has(index)){const value=cache.get(index);cache.delete(index);cache.set(index,value);return value;}
@@ -54,7 +74,7 @@ export async function createMaxStabilization(file,videoSamples,readSample=async 
   // packet calls deduplicate; different packets serialize without aliasing video.
   while(pending.size){await Promise.race(pending.values());check(g);if(pending.has(index))return pending.get(index);if(cache.has(index))return cache.get(index);}
   const job=(async()=>{
-   const readStart=performance.now(),bytes=await readSample(packets[index],index);check(g);const elapsed=performance.now()-readStart;stats.readMilliseconds+=elapsed;stats.maxReadMilliseconds=Math.max(stats.maxReadMilliseconds,elapsed);if(bytes.byteLength!==packets[index].size)throw new Error('Truncated GPMF packet.');
+   const readStart=performance.now(),bytes=await readTelemetry(()=>readSample(packets[index],index));check(g);const elapsed=performance.now()-readStart;stats.readMilliseconds+=elapsed;stats.maxReadMilliseconds=Math.max(stats.maxReadMilliseconds,elapsed);if(bytes.byteLength!==packets[index].size)throw new Error('Truncated GPMF packet.');
    const streams=parseGpmfOrientation(bytes),c=streams.filter(s=>s.key==='CORI'),i=streams.filter(s=>s.key==='IORI');
    if(c.length!==1||i.length!==1||c[0].total!==i[0].total||c[0].values.length!==i[0].values.length)throw new Error('Matching CORI and IORI streams are required.');
    const cori=c[0],iori=i[0],start=cori.total-cori.values.length;

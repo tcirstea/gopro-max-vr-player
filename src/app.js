@@ -51,7 +51,7 @@ function applyNativePreferences(player){
  syncAudioPreferences();syncAudioMode(player.audioState);
 }
 
-let renderer,objectURL=null,generation=0,pendingFile=null,pendingBlob=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
+let renderer,graphicsLost=false,objectURL=null,generation=0,pendingFile=null,pendingBlob=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
 let playlist=[],playlistIndex=-1,playWhenReady=false,playlistEpoch=0,playlistVersion=0,playlistSort='added',playlistDescending=false;
 let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0,pageStored=false;
 let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null,browserReady=false;
@@ -130,7 +130,7 @@ function syncPlaylist(){
  $('playlist-select').value=String(playlistIndex);$('open-playlist').disabled=!playlist.length;playlistBrowser.render();
 }
 function setPlaylist(files){
- if(!files.length)return;
+ if(graphicsLost||!files.length)return;
  revealControls();cancelRelativeSeek();stopPreview();playlistEpoch++;playlistVersion++;playlist=createPlaylistEntries(files,playlistEpoch);playlistIndex=-1;
  playlist=sortPlaylistEntries(playlist,playlistSort,playlistDescending);
  const opened=selectClip(0,false);enrichPlaylist(playlistEpoch);return opened;
@@ -149,14 +149,30 @@ function advancePlaylist(current){
  const revision=transportRevision;
  Promise.resolve().then(()=>{if(!relativeSeek&&revision===transportRevision&&current===generation&&playlistIndex>=0&&playlistIndex<playlist.length-1)selectClip(playlistIndex+1,true,true);});
 }
-// pause() rejects a play() that is still pending with AbortError. That is the user's own request, not a refusal.
-function playbackBlocked(error,current,hint=''){if(current===generation&&error.name!=='AbortError')problem(`Playback blocked: ${error.message}${hint}`);}
-async function resumeWhenReady(current){
+// An audio-device unlock can outlive Pause and even a second Play on the same clip.
+// Only the current request can report a failure or clear the pending state.
+let playRequest=0;
+function pausePlayback(){
+ playRequest++;pendingPlayback=0;
+ if(nativePlayer)nativePlayer.pause();else video.pause();
+}
+async function startPlayback(current,hint=''){
+ const request=++playRequest;
+ pendingPlayback=1;stopPreview();
+ if(nativePlayer)$('play').textContent='Pause';
+ try{if(nativePlayer)await nativePlayer.play();else await video.play();}
+ catch(error){if(current===generation&&request===playRequest&&error.name!=='AbortError')problem(`Playback blocked: ${error.message}${hint}`);}
+ finally{
+  if(current===generation&&request===playRequest){
+   pendingPlayback=0;
+   if(nativePlayer)$('play').textContent=nativePlayer.playing?'Pause':'Play';
+   schedulePreviews();
+  }
+ }
+}
+function resumeWhenReady(current){
  if(!playWhenReady||current!==generation)return;
- playWhenReady=false;pendingPlayback++;
- try{stopPreview();if(nativePlayer)await nativePlayer.play();else await video.play();}
- catch(error){playbackBlocked(error,current,'. Press Play to continue.');}
- finally{if(current===generation){pendingPlayback--;schedulePreviews();}}
+ playWhenReady=false;return startPlayback(current,'. Press Play to continue.');
 }
 $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
 $('next').addEventListener('click',()=>selectClip(playlistIndex+1));
@@ -190,7 +206,7 @@ $('canvas').addEventListener('xrmirrorerror',event=>status(event.detail));
 // Read live transport state each XR frame; buffering must not consume the
 // panel's two seconds of actual playback. The provider also works in demo mode.
 renderer?.onXRPanelState?.(()=>({
- mediaId:generation,playing:relativeSeek?relativeSeek.playing:nativePlayer?nativePlayer.playing:!!objectURL&&!video.paused&&!video.ended,
+ mediaId:generation,playing:relativeSeek?relativeSeek.playing:nativePlayer?nativePlayer.playing||pendingPlayback>0:!!objectURL&&!video.paused&&!video.ended,
  advancing:!relativeSeek&&(nativePlayer?nativeAdvancing:!!objectURL&&!video.paused&&!video.ended&&!video.seeking&&video.readyState>=3),
  currentTime:nativePlayer?nativeTime:video.currentTime,duration:nativePlayer?nativePlayer.duration:video.duration,
  canPlay:!!relativeSeek||!$('play').disabled,canSeek:!$('seek').disabled,canMute:!$('muted').disabled,muted:preferences.muted,
@@ -217,6 +233,7 @@ const hasHEVC=video.canPlayType('video/mp4; codecs="hvc1.1.6.L153.B0"');
 $('capabilities').textContent=`This browser: WebGL ${renderer?'available':'unavailable'} · WebCodecs ${'VideoDecoder' in window?'available':'unavailable'} · HEVC media hint: ${hasHEVC||'not reported'}. These hints do not validate native MAX playback.`;
 function clearMedia({preserveFrame=false}={}){nativeTime=0;nativeAdvancing=false;nativePlayer?.close();nativePlayer=null;$('diagnostics-panel').hidden=true;playbackStatus('');$('play').textContent=relativeSeek?.playing?'Pause':'Play';$('muted').disabled=false;syncAudioPreferences();video.pause();video.removeAttribute('src');video.load();if(objectURL)URL.revokeObjectURL(objectURL);objectURL=null;pendingFile=null;pendingBlob=null;$('play').disabled=!relativeSeek;$('seek').disabled=true;$('seek').value=0;$('time').textContent='0:00 / 0:00';if(!preserveFrame){renderer?.setSource(demoPanorama());$('source').textContent='DEMO PANORAMA';$('view-title').textContent='Take a look around';syncViewHelp();}}
 async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null,onReady=null,onBrowserPending=null}={}){
+ if(graphicsLost){prepared?.close();onReady?.(false);return;}
  completeMediaReady(false);mediaStartTime=initialTime;mediaReadyCallback=onReady;
  nextClipPreload.cancel();preloadResumeAfter=null;latestPlayback=null;stopPreview();mediaOpening=true;pendingPlayback=0;const current=++generation;let ended=false;clearMedia({preserveFrame});$('filename').textContent=file.name;$('metadata').textContent='';status('Inspecting local container metadata…');
  try{const info=prepared?.info||await inspectFile(file,{allowBrowser:true});if(current!==generation)return;
@@ -227,7 +244,7 @@ async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null
   const preparedMovie=prepared?.movie;prepared=null;
   const player=await createNativePlayer(file,{autoTick:false,preparedMovie,initialTime:initialTime??0,
    onFrames(a,b,options){if(current!==generation)return;renderer.setMaxSources(a,b,options);$('source').textContent='LOCAL MAX · EXPERIMENTAL EAC';$('view-title').textContent='Your point of view';syncViewHelp();},
-   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?'Buffering paired video frames… Playback time is held until frames are ready.':state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
+   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?'Buffering paired video frames… Playback time is held until frames are ready.':state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
    onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
   });
   if(current!==generation){player.close();return;}nativePlayer=player;seekDurations.set(file,player.duration);$('diagnostics-panel').hidden=false;$('play').disabled=false;$('seek').disabled=false;applyNativePreferences(player);$('muted').disabled=!player.audioState?.available;syncAudioMode(player.audioState);
@@ -289,7 +306,12 @@ video.addEventListener('durationchange',()=>{
  const learned=$('seek').disabled&&Number.isFinite(video.duration);syncBrowserDuration();if(learned)browserStatus();
 });
 video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;problem('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
-async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){playbackBlocked(error,current);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
+async function togglePlayback(){
+ if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}
+ if($('play').disabled)return;
+ if(nativePlayer?nativePlayer.playing||pendingPlayback>0:!video.paused){pausePlayback();schedulePreviews();return;}
+ return startPlayback(generation);
+}
 $('play').addEventListener('click',togglePlayback);
 $('canvas').addEventListener('xrtoggleplay',togglePlayback);
 $('canvas').addEventListener('xrseek',event=>seekRelative(event.detail));
@@ -309,7 +331,7 @@ function seekRelative(seconds){
   }
   const job={items:playlist.slice(),index:playlistIndex,time,delta:seconds,revision:0,playing:playIntent(),abort:new AbortController()};
   seekDurations.set(job.items[job.index].file,duration);relativeSeek=job;transportRevision++;playWhenReady=false;
-  cancelPreloadForSeek();stopPreview();if(nativePlayer)nativePlayer.pause();else video.pause();
+  cancelPreloadForSeek();stopPreview();pausePlayback();
   $('play').textContent=job.playing?'Pause':'Play';status('Seeking across the playlist… Reading local clip durations.');
   job.promise=runRelativeSeek(job);return job.promise;
  }catch(error){status(`Seeking failed: ${error.message}`);}
@@ -342,8 +364,8 @@ async function runRelativeSeek(job){
    }
    if(Math.abs(currentPlaybackTime()-target.time)>.000001)applySeek(target.time);
    else cancelPreloadForSeek(target.time);
-   // Only the end of the playlist resolves to a clip's exact end. play() there would restart a browser video from zero.
-   const atEnd=!nativePlayer&&target.time>=target.duration;
+   // Only the end of the playlist resolves to a clip's exact end. Play there would restart from zero.
+   const atEnd=target.time>=target.duration;
    relativeSeek=null;playWhenReady=job.playing&&!atEnd;if(atEnd)$('play').textContent='Play';playbackStatus('');status(`Seeked to ${formatTime(target.time)} in clip ${target.index+1} of ${job.items.length}.`);
    await resumeWhenReady(generation);schedulePreviews();return;
   }
@@ -353,7 +375,7 @@ async function runRelativeSeek(job){
   // destination fails, try to return to the original position instead.
   if(playlist[playlistIndex]?.id!==job.items[job.index].id){
    const restored=await openTarget(job.index,job.time);if(!active())return;
-   if(!restored){relativeSeek=null;playWhenReady=false;problem(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
+   if(!restored){cancelRelativeSeek();playWhenReady=false;$('play').textContent='Play';problem(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
   }
   if(!active())return;relativeSeek=null;playWhenReady=job.playing;const current=generation;
   await resumeWhenReady(current);
@@ -383,15 +405,38 @@ $('double-height-rows').addEventListener('change',()=>{
  playlistVersion++;playlistBrowser.render();
 });
 syncAudioMode();
-$('demo').addEventListener('click',()=>{cancelRelativeSeek();completeMediaReady(false);nextClipPreload.cancel();latestPlayback=null;++generation;stopPreview();playlistEpoch++;playlistVersion++;playlist=[];playlistIndex=-1;playWhenReady=false;mediaOpening=false;pendingPlayback=0;playlistBrowser.close();$('viewer').classList?.remove('controls-hidden');syncPlaylist();$('playlist-select').replaceChildren();clearMedia();$('filename').textContent='Generated demo panorama';$('metadata').textContent='';status('This is a synthetic panorama for testing navigation—not GoPro footage.');});
+function discardSelection(){
+ cancelRelativeSeek();completeMediaReady(false);nextClipPreload.cancel();latestPlayback=null;++generation;
+ stopPreview();playlistEpoch++;playlistVersion++;playlist=[];playlistIndex=-1;playWhenReady=false;mediaOpening=false;pendingPlayback=0;
+ playlistBrowser.close();$('viewer').classList?.remove('controls-hidden');syncPlaylist();$('playlist-select').replaceChildren();
+ clearMedia({preserveFrame:graphicsLost});
+}
+$('demo').addEventListener('click',()=>{
+ if(graphicsLost)return;
+ discardSelection();$('filename').textContent='Generated demo panorama';$('metadata').textContent='';status('This is a synthetic panorama for testing navigation—not GoPro footage.');
+});
 $('reset').addEventListener('click',()=>renderer?.reset());
 $('fullscreen').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('viewer').requestFullscreen();}catch{status('Full screen is unavailable in this browser or embedded context.');}});
-$('canvas').addEventListener('webglcontextlost',e=>{e.preventDefault();cancelRelativeSeek();playWhenReady=false;nextClipPreload.cancel();nativePlayer?.pause();video.pause();problem('Graphics context lost. Reload this page to restore the viewer.');});
+$('canvas').addEventListener('webglcontextlost',e=>{
+ // The renderer cannot draw again until reload. Retire pending loads as well
+ // as active media so browser audio cannot restart behind a blank viewer.
+ e.preventDefault();graphicsLost=true;discardSelection();
+ $('file').disabled=true;$('demo').disabled=true;
+ problem('Graphics context lost. Reload this page to restore the viewer.');
+});
 $('canvas').addEventListener('xrerror',e=>status(`VR unavailable: ${e.detail} Close any existing immersive session in your headset or another tab, then try Enter VR again. Desktop playback is still available.`));
-$('canvas').addEventListener('rendererror',e=>problem(`Video texture unavailable: ${e.detail}`));
+$('canvas').addEventListener('rendererror',e=>{
+ // A failed flat video upload drops the renderer's source. Stop that clip's
+ // independent media element too, but leave the other playlist items usable.
+ if(objectURL&&browserReady){
+  cancelRelativeSeek();completeMediaReady(false);nextClipPreload.cancel();latestPlayback=null;
+  ++generation;playWhenReady=false;pendingPlayback=0;clearMedia({preserveFrame:true});
+ }
+ problem(`Video texture unavailable: ${e.detail}`);
+});
 window.addEventListener('pagehide',event=>{
  // Browsers may keep the page in memory and restore it on Back. Only pause then: the queue, players and object URL are still needed.
- if(event?.persisted){pageStored=true;stopPreview();nextClipPreload.cancel();if(relativeSeek)relativeSeek.playing=false;playWhenReady=false;nativePlayer?.pause();video.pause();$('play').textContent='Play';return;}
+ if(event?.persisted){pageStored=true;stopPreview();nextClipPreload.cancel();if(relativeSeek)relativeSeek.playing=false;playWhenReady=false;pausePlayback();$('play').textContent='Play';return;}
  cancelRelativeSeek();completeMediaReady(false);nextClipPreload.close();stopPreview();playlistEpoch++;playlist=[];++generation;playWhenReady=false;nativePlayer?.close();if(objectURL)URL.revokeObjectURL(objectURL);
 });
 window.addEventListener('pageshow',event=>{if(event.persisted){pageStored=false;schedulePreviews();}});
