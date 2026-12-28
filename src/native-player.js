@@ -53,17 +53,22 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    const [a,b]=streams.map(s=>s.frames);
    // Discard unmatched moments; never combine different timestamps.
    while(a.length&&b.length&&Math.abs(a[0].timestamp-b[0].timestamp)>2){const queue=a[0].timestamp<b[0].timestamp?a:b,frame=queue.shift();if(queue===a)orientations.delete(frame.timestamp);frame.close();stats.unpairedFrames++;}
+   // Once a flushed track has nothing beyond its partner's newest picture, every
+   // pair that can still be formed is already queued: the partner may even have
+   // a full output buffer of unpairable pictures and never finish decoding.
+   // Hold the last pair to the end instead of waiting for one that cannot come.
+   const complete=streams.some((s,i)=>{const last=s.frames.at(-1),other=streams[1-i].frames.at(-1);return s.done&&(!last||other?.timestamp>=last.timestamp-2);});
    let resumed=false;
    // A suspended context retains its exact elapsed audio clock. Capture it
    // before pause() clears the anchor; the previous RAF mediaClock is stale.
    if(playing&&audio?.available&&!audio.ready){if(!buffering)mediaClock=audio.clock();setBuffering(true);}
    const audioEnd=audio?.available?audio.readyEnd(mediaClock):movie.duration;
-   if(playing&&buffering&&streams.every(s=>s.frames.length>=START_BUFFER||s.done)&&(!audio?.available||(audio.ready&&audioEnd>=Math.min(movie.duration,mediaClock+.04)-.000002))){setBuffering(false);resumed=true;}
+   if(playing&&buffering&&(complete||streams.every(s=>s.frames.length>=START_BUFFER||s.done))&&(!audio?.available||(audio.ready&&audioEnd>=Math.min(movie.duration,mediaClock+.04)-.000002))){setBuffering(false);resumed=true;}
    let desired=playing?(buffering?mediaClock:audio?.available?audio.clock():mediaClock+(resumed?0:elapsed)):Math.max(target,currentTime);
    // Freeze at the end of available paired media, not the wall clock. A slow
    // decoder must never cause a seek-like rush through frames or a false EOF.
    const end=f=>(f.timestamp+(f.duration||33367))/1e6;
-   const videoEnd=a.length&&b.length?Math.min(end(a.at(-1)),end(b.at(-1)),movie.duration):shownEnd;
+   const videoEnd=complete?movie.duration:a.length&&b.length?Math.min(end(a.at(-1)),end(b.at(-1)),movie.duration):shownEnd;
    const bufferedEnd=Math.min(videoEnd,audioEnd);
    if(playing)desired=Math.min(desired,Math.max(mediaClock,bufferedEnd));
    let next=null;
@@ -77,7 +82,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    if(next){try{const start=performance.now();onFrames(...next,{stabilization:orientations.get(next[0].timestamp)||null});orientations.delete(next[0].timestamp);const cost=performance.now()-start;stats.uploadMilliseconds+=cost;stats.maxUploadMilliseconds=Math.max(stats.maxUploadMilliseconds,cost);shown.forEach(f=>f.close());shown=next;shownEnd=Math.min(...next.map(end),movie.duration);currentTime=next[0].timestamp/1e6;stats.presentedPairs++;notify();}catch(error){next.forEach(f=>f.close());fail(error);}}
    mediaClock=desired;
    if(playing&&!failed){
-    if(shownEnd>=movie.duration-.000002&&mediaClock>=movie.duration-.000002){playing=false;buffering=false;ended=true;currentTime=movie.duration;audio?.pause(movie.duration);notify();}
+    if((complete||shownEnd>=movie.duration-.000002)&&mediaClock>=movie.duration-.000002){playing=false;buffering=false;ended=true;currentTime=movie.duration;audio?.pause(movie.duration);notify();}
     else if(mediaClock>=bufferedEnd-.000002)setBuffering(true);
     if(!buffering)audio?.schedule(mediaClock,videoEnd);
    }

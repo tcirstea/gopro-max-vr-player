@@ -4,11 +4,11 @@ import {demuxNative,hevcCodec} from '../src/native-demux.js';
 import {createNativePlayer} from '../src/native-player.js';
 const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const words=(...values)=>{const b=Buffer.alloc(values.length*4);values.forEach((v,i)=>b.writeUInt32BE(v,i*4));return b;};
-function fixture({offset=8,ctts=false,width=4096,counts=[3,2]}={}){
+function fixture({offset=8,ctts=false,width=4096,counts=[3,2],stts=counts.map(n=>[[n,40]])}={}){
  const hvcc=Buffer.alloc(23);hvcc[0]=1;hvcc[1]=1;hvcc[2]=0x60;hvcc[12]=153;
- function track(count){const h=Buffer.alloc(12);h.write('vide',8);const entry=Buffer.alloc(78);entry.writeUInt16BE(width,24);entry.writeUInt16BE(1344,26);
- return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000, count*40)),box('minf',box('stbl',box('stsd',words(0,1),box('hvc1',entry,box('hvcC',hvcc))),box('stsz',words(0,1,count)),box('stts',words(0,1,count,40)),box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,offset)),...(ctts?[box('ctts',words(0,1,count,1))]:[])))));}
- return new File([box('mdat',Buffer.alloc(Math.max(...counts))),box('moov',...counts.map(track))],'sample.360');
+ function track(runs){const count=runs.reduce((n,[c])=>n+c,0),h=Buffer.alloc(12);h.write('vide',8);const entry=Buffer.alloc(78);entry.writeUInt16BE(width,24);entry.writeUInt16BE(1344,26);
+ return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000,runs.reduce((n,[c,d])=>n+c*d,0))),box('minf',box('stbl',box('stsd',words(0,1),box('hvc1',entry,box('hvcC',hvcc))),box('stsz',words(0,1,count)),box('stts',words(0,runs.length,...runs.flat())),box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,offset)),...(ctts?[box('ctts',words(0,1,count,1))]:[])))));}
+ return new File([box('mdat',Buffer.alloc(Math.max(...stts.map(runs=>runs.reduce((n,[c])=>n+c,0))))),box('moov',...stts.map(track))],'sample.360');
 }
 test('native sample tables preserve byte positions and microsecond timestamps',async()=>{const d=await demuxNative(fixture());assert.equal(d.duration,.08);assert.equal(d.tracks[0].config.codec,'hvc1.1.6.L153');assert.deepEqual(d.tracks[0].samples.map(s=>[s.offset,s.timestamp,s.duration,s.key]),[[8,0,40000,true],[9,40000,40000,false],[10,80000,40000,false]]);assert.equal((await d.read(d.tracks[0].samples[0])).byteLength,1);});
 test('rejects invalid offsets, unsupported dimensions and reordered timestamps',async()=>{await assert.rejects(demuxNative(fixture({offset:999999})),/outside/);await assert.rejects(demuxNative(fixture({ctts:true})),/Reordered/);await assert.rejects(demuxNative(fixture({width:12})),/4096/);});
@@ -37,21 +37,21 @@ test('decoder backpressure bounds retained inputs even if codec never emits',asy
 
 // Simulates codecs whose requests dequeue immediately but outputs are held by
 // the hardware until a batch is available (unlike immediate-output mocks).
-async function delayedHarness(run,{initialTime=0}={}){
+async function delayedHarness(run,{initialTime=0,file=fixture({counts:[100,100]}),skip=()=>false,durations=true}={}){
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
  const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
  const decoders=[],allFrames=[],presented=[];let callback;
  class Decoder{
   static async isConfigSupported(){return {supported:true};}
-  constructor(opts){this.opts=opts;this.state='configured';this.chunks=[];this.decodeQueueSize=0;decoders.push(this);}
+  constructor(opts){this.opts=opts;this.state='configured';this.chunks=[];this.decodeQueueSize=0;this.track=decoders.push(this)-1&1;}
   configure(){} decode(chunk){this.chunks.push(chunk);}
-  emit(count=Infinity){for(const chunk of this.chunks.splice(0,count)){const f={timestamp:chunk.timestamp,duration:chunk.duration,closed:false,close(){this.closed=true;}};allFrames.push(f);this.opts.output(f);}}
+  emit(count=Infinity){for(const chunk of this.chunks.splice(0,count)){if(skip(this.track,chunk.timestamp))continue;const f={timestamp:chunk.timestamp,duration:durations?chunk.duration:null,closed:false,close(){this.closed=true;}};allFrames.push(f);this.opts.output(f);}}
   async flush(){this.emit();} close(){this.state='closed';}
  }
  Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(x){Object.assign(this,x);}},requestAnimationFrame:cb=>{callback=cb;return 1;},cancelAnimationFrame:()=>{}});
  const settle=()=>new Promise(r=>setImmediate(r));
  let p;
- try{p=await createNativePlayer(fixture({counts:[100,100]}),{initialTime,onFrames:(a,b)=>{assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({p,decoders,allFrames,presented,tick:n=>callback(n),settle});}
+ try{p=await createNativePlayer(file,{initialTime,onFrames:(a,b)=>{assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({p,decoders,allFrames,presented,tick:n=>callback(n),settle});}
  finally{p?.close();assert.ok(allFrames.every(f=>f.closed));Object.assign(globalThis,saved);}
 }
 test('delayed outputs beyond eight inputs can progress; only one paired upload per animation frame',async()=>{
@@ -92,6 +92,37 @@ test('batched decode drains to actual final pair, then replay starts from zero',
   p.play();assert.equal(p.playing,true);assert.equal(p.getDiagnostics().state.mediaClock,0);
   await settle();decoders.slice(2).forEach(d=>d.emit(4));await settle();tick(8000);
   assert.equal(presented.at(-1),0);
+ });
+});
+
+// Only complete pairs are shown. A tail without partners holds the last pair,
+// even when the other track has more pictures left than its buffers can take.
+for(const [name,options,lastPair] of [
+ ['a track holding its last picture for two frames',{file:fixture({stts:[[[100,40]],[[98,40],[1,80]]]})},3920000],
+ ['a track holding its last picture for forty frames',{file:fixture({stts:[[[60,40],[1,1600]],[[100,40]]]})},2400000],
+ ['one skipped final picture',{skip:(track,time)=>track===1&&time===3960000},3920000],
+ ['nine skipped final pictures',{skip:(track,time)=>track===0&&time>=3640000},3600000],
+ ['output without frame durations',{file:fixture({stts:[[[80,50]],[[80,50]]]}),durations:false},3950000]
+])test(`playback ends once and on time after ${name}`,async()=>{
+ await delayedHarness(async({p,decoders,presented,tick,settle})=>{
+  let now=0,clock=0;p.play();
+  for(;now<9000&&p.playing;now+=40){decoders.forEach(d=>d.emit(4));await settle();tick(now);const next=p.getDiagnostics().state.mediaClock;assert.ok(next>=clock&&next-clock<=.0400001,'the clock neither jumps nor stops');clock=next;}
+  const d=p.getDiagnostics();assert.equal(p.playing,false);assert.equal(d.state.buffering,false);assert.equal(d.state.currentTime,4);
+  assert.ok(now>=4000&&now<4400,`ended after ${now} ms`);assert.equal(d.counters.bufferingEvents,1,'only initial startup buffers');assert.equal(presented.at(-1),lastPair);
+  p.play();assert.equal(p.playing,true);assert.equal(p.getDiagnostics().state.mediaClock,0,'replay restarts');
+ },options);
+});
+test('a finished track never ends the clip while its partner is still flushing the last pictures',async()=>{
+ await delayedHarness(async({p,decoders,presented,tick,settle})=>{
+  let finish;decoders[1].flush=()=>new Promise(resolve=>finish=()=>{decoders[1].emit();resolve();});p.play();let now=0;
+  for(;now<9000&&!finish;now+=40){decoders.forEach(d=>d.emit(4));await settle();tick(now);}
+  // Track 0 has delivered everything. Track 1 has accepted, not returned, its tail.
+  for(const end=now+5000;now<end;now+=40){decoders[0].emit();await settle();tick(now);}
+  const held=p.getDiagnostics();assert.deepEqual(held.tracks.map(t=>t.done),[true,false]);assert.ok(held.tracks[1].pending>0);
+  assert.equal(p.playing,true);assert.equal(held.state.buffering,true);assert.ok(held.state.mediaClock<4);
+  finish();for(let i=0;i<200&&p.playing;i++,now+=40){await settle();tick(now);}
+  assert.equal(p.playing,false);assert.equal(p.getDiagnostics().state.currentTime,4);assert.equal(presented.at(-1),3960000);
+  assert.equal(p.getDiagnostics().counters.unpairedFrames,0);assert.equal(presented.length+p.getDiagnostics().counters.droppedPairs,100,'no pair is lost');
  });
 });
 

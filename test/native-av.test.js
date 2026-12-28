@@ -3,16 +3,16 @@ import assert from 'node:assert/strict';
 import {createNativePlayer} from '../src/native-player.js';
 const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const words=(...v)=>{const b=Buffer.alloc(v.length*4);v.forEach((x,i)=>b.writeUInt32BE(x,i*4));return b;};
-function fixture(){
+function fixture({video=[[[100,40]],[[100,40]]]}={}){
  const count=100,hvcc=Buffer.alloc(23);hvcc[0]=1;hvcc[1]=1;hvcc[2]=0x60;hvcc[12]=153;
- function track(audio){const h=Buffer.alloc(12);h.write(audio?'soun':'vide',8);const entry=Buffer.alloc(audio?28:78);let desc;
+ function track(audio,runs=[[100,40]]){const count=runs.reduce((n,[c])=>n+c,0),h=Buffer.alloc(12);h.write(audio?'soun':'vide',8);const entry=Buffer.alloc(audio?28:78);let desc;
   if(audio){entry.writeUInt16BE(2,16);entry.writeUInt32BE(48000*65536,24);const asc=Buffer.from([5,2,0x11,0x90]);const dc=Buffer.concat([Buffer.from([0x40,0x15]),Buffer.alloc(11),asc]);const es=Buffer.concat([Buffer.from([0,1,0,4,dc.length]),dc]);desc=box('mp4a',entry,box('esds',words(0),Buffer.from([3,es.length]),es));}
   else{entry.writeUInt16BE(4096,24);entry.writeUInt16BE(1344,26);desc=box('hvc1',entry,box('hvcC',hvcc));}
-  return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000,count*40)),box('minf',box('stbl',box('stsd',words(0,1),desc),box('stsz',words(0,1,count)),box('stts',words(0,1,count,40)),box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,8))))));
+  return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000,runs.reduce((n,[c,d])=>n+c*d,0))),box('minf',box('stbl',box('stsd',words(0,1),desc),box('stsz',words(0,1,count)),box('stts',words(0,runs.length,...runs.flat())),box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,8))))));
  }
- return new File([box('mdat',Buffer.alloc(count)),box('moov',track(false),track(false),track(true))],'private.360');
+ return new File([box('mdat',Buffer.alloc(count)),box('moov',...video.map(runs=>track(false,runs)),track(true))],'private.360');
 }
-async function harness(run,{manual=false}={}){
+async function harness(run,{manual=false,file=fixture()}={}){
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','AudioContext','AudioDecoder','EncodedAudioChunk','requestAnimationFrame','cancelAnimationFrame'];const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
  const videos=[],contexts=[],sources=[],frames=[];let tick,windowRequests=0;
  class VideoDecoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';this.chunks=[];videos.push(this);}configure(){}decode(c){this.chunks.push(c);}emit(n=4){for(const c of this.chunks.splice(0,n)){const f={timestamp:c.timestamp,duration:c.duration,closed:false,close(){this.closed=true;}};frames.push(f);this.o.output(f);}}async flush(){this.emit(Infinity);}close(){this.state='closed';}}
@@ -20,7 +20,7 @@ async function harness(run,{manual=false}={}){
  class AudioContext{constructor(){this.currentTime=0;this.state='suspended';this.destination={};contexts.push(this);}createGain(){return {gain:{value:0,setValueAtTime(){}},connect(){},disconnect(){}};}createBuffer(c,n,rate){return {numberOfChannels:c,length:n,sampleRate:rate,copyToChannel(){}};}createBufferSource(){const s={connect(){},disconnect(){},start(when,offset,duration){Object.assign(this,{when,offset,duration});},stop(){this.stopped=true;}};sources.push(s);return s;}async resume(){this.state='running';}async close(){this.state='closed';}}
  Object.assign(globalThis,{isSecureContext:true,VideoDecoder,AudioDecoder,AudioContext,EncodedVideoChunk:class{constructor(c){Object.assign(this,c);}},EncodedAudioChunk:class{constructor(c){Object.assign(this,c);}},requestAnimationFrame:cb=>{windowRequests++;tick=cb;return 1;},cancelAnimationFrame(){}});
  let player;const presented=[],settle=()=>new Promise(r=>setImmediate(r));
- try{player=await createNativePlayer(fixture(),{autoTick:!manual,onFrames(a,b){assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({player,videos,contexts,sources,presented,tick:n=>manual?player.advance(n):tick(n),windowRequests:()=>windowRequests,settle});}
+ try{player=await createNativePlayer(file,{autoTick:!manual,onFrames(a,b){assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({player,videos,contexts,sources,presented,tick:n=>manual?player.advance(n):tick(n),windowRequests:()=>windowRequests,settle});}
  finally{player?.close();assert.ok(frames.every(f=>f.closed));Object.assign(globalThis,saved);}
 }
 test('native audio master clock freezes at paired video starvation and resumes at the same timestamp',async()=>{
@@ -115,4 +115,13 @@ test('replay from the end survives an audio-mode change before or during audio s
   if(!during)player.setAudioMode('stereo');const release=deferResume(),pending=player.play();if(during)player.setAudioMode('stereo');await release(pending);
   assert.equal(player.playing,true);assert.equal(player.currentTime,0,'the clip restarts instead of ending again at once');
  });
+});
+test('audio plays through a video tail that has no partner frames and ends the clip once',async()=>{
+ await harness(async({player,videos,contexts,sources,presented,tick,settle})=>{
+  await decodeAll(videos,settle);tick(0);await player.play();await settle();
+  let now=0;for(;now<6000&&player.playing;now+=20){videos.forEach(v=>v.emit(Infinity));await settle();contexts[0].currentTime=now/1000;tick(now);}
+  assert.equal(player.playing,false);assert.equal(player.getDiagnostics().state.currentTime,4);assert.ok(now>=4000&&now<4200,`ended after ${now} ms`);
+  assert.equal(presented.at(-1),2400000);assert.equal(player.getDiagnostics().counters.bufferingEvents,1);assert.equal(player.getDiagnostics().audio.underruns,0);
+  assert.ok(Math.abs(sources.reduce((sum,s)=>sum+s.duration,0)-4)<.02,'all audio is scheduled exactly once');
+ },{file:fixture({video:[[[100,40]],[[60,40],[1,1600]]]})});
 });
