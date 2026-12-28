@@ -23,6 +23,21 @@ export function children(v, start, end) {
   }
   return result;
 }
+// Best-effort variant for optional metadata: keep the well-formed boxes that
+// precede a malformed one instead of losing all of them. Playback selection
+// and demuxing keep using the strict children() above.
+export function childrenUpToError(v, start, end) {
+  const result = []; let offset = start;
+  try {
+    while (offset < end) {
+      if (result.length >= MAX_BOXES) break;
+      const b = header(v, offset, end);
+      if (offset + b.size > end) break;
+      result.push({...b, start: offset + b.bytes, end: offset + b.size}); offset += b.size;
+    }
+  } catch { /* Return the salvaged prefix. */ }
+  return result;
+}
 export function descend(v, parent, path) {
   let box = parent;
   for (const type of path) {
@@ -36,6 +51,9 @@ export async function readMovie(file) {
   while (offset < file.size) {
     if (++count > MAX_BOXES) throw new Error('Too many top-level MP4 boxes.');
     const buf = await file.slice(offset, Math.min(offset + 32, file.size)).arrayBuffer();
+    // A short read (file changed or truncated under us) must not be parsed
+    // as if the declared boxes were present.
+    if (buf.byteLength !== Math.min(32, file.size - offset)) throw new Error('Truncated MP4 container.');
     const view = new DataView(buf);
     const b = header(view, 0, buf.byteLength);
     if (view.getUint32(0) === 0) b.size = file.size - offset;
@@ -43,7 +61,9 @@ export async function readMovie(file) {
     if (b.type === 'ftyp' && b.size >= b.bytes + 4) brand = ascii(view, b.bytes, 4);
     if (b.type === 'moov') {
       if (b.size > MAX_MOOV) throw new Error('Metadata exceeds the safe 16 MiB inspection limit.');
-      moov = new DataView(await file.slice(offset + b.bytes, offset + b.size).arrayBuffer());
+      const payload = await file.slice(offset + b.bytes, offset + b.size).arrayBuffer();
+      if (payload.byteLength !== b.size - b.bytes) throw new Error('Truncated MP4 container.');
+      moov = new DataView(payload);
     }
     offset += b.size;
   }

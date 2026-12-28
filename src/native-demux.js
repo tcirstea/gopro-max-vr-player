@@ -45,7 +45,9 @@ export function createMovieInput(file,tracks=[]){
  let preparation=null,ready=false,closed=false;
  async function prepare(){
   if(closed)throw new Error('Local video input is closed.');
-  preparation??=reader.read({offset:0,size:1}).then(()=>{if(!closed)ready=true;});
+  // Concurrent consumers share one attempt, but a failed attempt is not
+  // cached: the next prepare/read retries instead of replaying the error.
+  preparation??=reader.read({offset:0,size:1}).then(()=>{if(!closed)ready=true;},error=>{preparation=null;throw error;});
   await preparation;
   if(closed)throw new Error('Local video input is closed.');
  }

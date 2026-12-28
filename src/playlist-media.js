@@ -1,5 +1,5 @@
 // Local-only playlist inspection. File.lastModified is NOT a creation date.
-import {readMovie, children, descend} from './inspect.js';
+import {readMovie, children, childrenUpToError, descend} from './inspect.js';
 import {readGoProInfo} from './gopro-info.js';
 import {demuxNative, createSampleReader} from './native-demux.js';
 const QUICKTIME_EPOCH_SECONDS = 2082844800;
@@ -31,12 +31,13 @@ export async function readPlaylistMetadata(file) {
     cameraModel: null, cameraFirmware: null, duration: null, videoTracks: [], nativeCandidate: false};
   try {
     const {moov} = await readMovie(file);
-    const boxes = children(moov, 0, moov.byteLength);
+    // Salvage date/duration/tracks preceding a malformed trailing box.
+    const boxes = childrenUpToError(moov, 0, moov.byteLength);
     const movie = boxes.find(b => b.type === 'mvhd');
     // Static metadata only. Timed GPMF (including GPS) is not scanned for the gallery.
     for (const userData of boxes.filter(b => b.type === 'udta')) {
       try {
-        const gpmf = children(moov, userData.start, userData.end).find(b => b.type === 'GPMF');
+        const gpmf = childrenUpToError(moov, userData.start, userData.end).find(b => b.type === 'GPMF');
         const camera = readGoProInfo(moov, gpmf);
         for (const key of ['cameraModel', 'cameraFirmware']) if (camera[key] !== null) result[key] = camera[key];
       } catch { /* Malformed optional user data does not hide usable media info. */ }

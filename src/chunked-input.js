@@ -133,7 +133,13 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
    const keys=keysFor(sample);
    if(keys.length>2)return Promise.reject(new Error('Sample exceeds the chunk buffer safety limit.'));
    current[trackIndex]=keys;
-   const needed=keys.map(entryFor);needed.forEach(entry=>{entry.refs++;entry.lastUse=++clock;});
+   const needed=keys.map(entryFor);
+   // A failed speculative read is retained only to stop drain() retrying it in
+   // a loop while it stays wanted. Demanding the chunk retries the physical
+   // read once, so a transient storage error cannot poison later playback;
+   // a repeated failure is reported to this consumer as before.
+   for(const entry of needed)if(entry.state==='error'){entry.state='queued';delete entry.error;entry.speculative=false;}
+   needed.forEach(entry=>{entry.refs++;entry.lastUse=++clock;});
    if(needed.every(entry=>entry.state==='ready'))stats.cacheHits++;
    if(needed.some(entry=>entry.speculative&&(entry.state==='ready'||entry.state==='loading')))stats.prefetchHits++;
    if(prefetch)updateAhead(sample,trackIndex,sampleIndex,keys);

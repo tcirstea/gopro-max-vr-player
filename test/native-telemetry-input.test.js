@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createNativePlayer} from '../src/native-player.js';
 import {demuxNative} from '../src/native-demux.js';
+import {parseGpmfOrientation} from '../src/gpmf.js';
 
 const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const words=(...v)=>{const b=Buffer.alloc(v.length*4);v.forEach((x,i)=>b.writeUInt32BE(x,i*4));return b;};
@@ -83,4 +84,12 @@ test('repeated seeks cancel telemetry consumers while shared chunk reservations 
   assert.ok(decoders.slice(0,-2).every(d=>d.submitted===0));assert.equal(snapshot.input[0].maxActiveReads,2);assert.ok(snapshot.input[0].maxReservedBytes<=256*1024*1024);assert.deepEqual(file.exactReads,[]);
   player.close();assert.equal(player.getDiagnostics().stabilization.cachedPackets,0);assert.equal(player.getDiagnostics().input[0].cachedBytes,0);
  }finally{player?.close();Object.assign(globalThis,saved);}
+});
+
+test('zero-filled GPMF tail padding is accepted, nonzero garbage is not',()=>{
+ const padded=Buffer.concat([packet(0),Buffer.alloc(64)]);
+ const streams=parseGpmfOrientation(padded);
+ assert.deepEqual(streams.map(s=>[s.key,s.total,s.values.length]),[['CORI',25,25],['IORI',25,25]]);
+ const garbage=Buffer.concat([packet(0),Buffer.alloc(63),Buffer.from([1])]);
+ assert.throws(()=>parseGpmfOrientation(garbage),/length|Truncated/);
 });
