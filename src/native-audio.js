@@ -22,7 +22,7 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  if(Context)for(const track of movie.audioTracks||[]){
   if(track.kind==='pcm-s32le')tracks.push(track);
   else if(globalThis.AudioDecoder&&globalThis.EncodedAudioChunk){try{if((await AudioDecoder.isConfigSupported(track.config)).supported)tracks.push(track);}catch{/* Unsupported AAC does not prevent video or spatial PCM. */}}
-  if(!tracks.includes(track))issues.push('This browser cannot decode AAC audio.');
+  if(!tracks.includes(track)&&!issues.includes('This browser cannot decode AAC audio.'))issues.push('This browser cannot decode AAC audio.');
  }
  const flat=tracks.find(t=>t.mode==='stereo')||tracks.find(t=>t.mode==='mono'),hasSpatial=tracks.some(t=>t.mode==='ambisonic');
  // Why a kind of audio is missing from this clip, known before playback starts.
