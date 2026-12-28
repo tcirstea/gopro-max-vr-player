@@ -218,3 +218,28 @@ test('telemetry, selected audio and paired video share four slots even across di
   }
  }finally{input.close();}
 });
+
+for(const [consumers,maxConcurrentReads] of [[4,2],[4,1],[5,2],[8,2]])test(`${consumers} distant readers that each hold a cached chunk can all cross into the next with ${maxConcurrentReads} read(s)`,{timeout:3000},async()=>{
+ const file=source(8192),tracks=Array.from({length:consumers},(_,track)=>({samples:[{offset:track*1024,size:12},{offset:track*1024+12,size:8}]}));
+ const input=createChunkedInput(file,{chunkBytes:16,maxConcurrentReads,tracks});
+ try{
+  // Fill the cache with the current chunks of the last four readers.
+  for(const [i,track] of tracks.entries())await input.read(track.samples[0],i,0,false);
+  let result;Promise.all(tracks.map((track,i)=>input.read(track.samples[1],i,1,false))).then(value=>result=value);
+  for(let i=0;i<50&&!result;i++){await tick();bounded(input);}
+  assert.ok(result,'readers wait on each other');result.forEach((data,i)=>assert.deepEqual(data,bytes(tracks[i].samples[1].offset,8)));
+  if(consumers===4)assert.equal(file.calls.length,8,'no chunk is given up and read again');
+ }finally{input.close();}
+});
+
+test('a partly copied sample is dropped by a seek or a failed second chunk without corrupting later reads',{timeout:3000},async()=>{
+ const file=source(256,{deferred:true,failAt:48}),input=createChunkedInput(file,{chunkBytes:16,maxConcurrentReads:1});
+ try{
+  const crossing=input.read({offset:13,size:8},0).then(()=>null,error=>error);await tick();file.finish();await tick();
+  assert.equal(input.getDiagnostics().cachedBytes,16,'the first chunk is already copied');input.reset();assert.equal((await crossing).name,'AbortError');
+  let failed;input.read({offset:45,size:8},0).then(()=>null,error=>failed=error);const other=input.read({offset:14,size:8},1);
+  for(let i=0;i<10;i++){file.finish();await tick();bounded(input);}
+  assert.match(failed.message,/storage failure/);assert.deepEqual(await other,bytes(14,8));
+  const after=input.read({offset:13,size:8},0);for(let i=0;i<4;i++){file.finish();await tick();}assert.deepEqual(await after,bytes(13,8));bounded(input);
+ }finally{input.close();file.finish();await tick();assert.equal(input.getDiagnostics().reservedBytes,0);}
+});
