@@ -117,7 +117,7 @@ function syncPlaylist(){
 }
 function setPlaylist(files){
  if(!files.length)return;
- cancelRelativeSeek();stopPreview();playlistEpoch++;playlistVersion++;playlist=createPlaylistEntries(files,playlistEpoch);playlistIndex=-1;
+ revealControls();cancelRelativeSeek();stopPreview();playlistEpoch++;playlistVersion++;playlist=createPlaylistEntries(files,playlistEpoch);playlistIndex=-1;
  playlist=sortPlaylistEntries(playlist,playlistSort,playlistDescending);
  const opened=selectClip(0,false);enrichPlaylist(playlistEpoch);return opened;
 }

@@ -144,3 +144,8 @@ test('the clip dropdown starts a clip without hiding controls or taking keyboard
   assert.equal(h.text('playlist-position'),position);assert.equal(h.video.paused,false);assert.equal(hidden(h),false);assert.equal(h.el('canvas').focused,undefined);
  }
 });
+test('a new selection opens paused with its controls visible, even after a playlist window hid them',async()=>{
+ const h=setup();await h.context.setPlaylist(natives);await pick(h,1);assert.equal(hidden(h),true);
+ await h.context.setPlaylist([]);assert.equal(hidden(h),true,'a canceled file picker changes nothing');
+ await h.context.setPlaylist(natives.slice(1));assert.equal(h.text('play'),'Play');assert.equal(hidden(h),false);
+});
