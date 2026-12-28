@@ -15,19 +15,23 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
  const notify=()=>onState({playing,buffering,preparing:movie.getInputState().preparing,inputStrategy:movie.getInputState().strategy,currentTime,duration:movie.duration,audio:audio?.state});
  const dispose=()=>{for(const s of streams){if(s.decoder.state!=='closed')s.decoder.close();s.frames.forEach(f=>f.close());}streams=[];};
  function fail(error){if(closed||failed)return;failed=true;playing=false;buffering=false;dispose();audio?.close();stabilization?.close();orientations.clear();movie.close();notify();onError(error);}
+ // Reordered input is rejected, so outputs keep decode order: an older input that
+ // is still in flight was skipped by the decoder without an error. Every output
+ // frees at least one input, even if a codec altered or repeated a timestamp.
+ function skip(s,input){s.skipped++;if(s.trackIndex===0)orientations.delete(input.timestamp);}
+ function takeInput(s,timestamp){let input=s.inFlight.shift();while(input?.timestamp<timestamp&&s.inFlight[0]?.timestamp<=timestamp){skip(s,input);input=s.inFlight.shift();}return input;}
  function pump(s,g){
   if(s.reading||closed||failed||g!==generation)return;
   s.reading=true;
   (async()=>{try{
-   while(g===generation&&!closed&&!failed&&s.index<s.track.samples.length&&s.frames.length<OUTPUT_BUFFER&&s.pending+s.frames.length<MAX_IN_FLIGHT&&(s.decoder.decodeQueueSize||0)<DECODE_QUEUE){
+   while(g===generation&&!closed&&!failed&&s.index<s.track.samples.length&&s.frames.length<OUTPUT_BUFFER&&s.inFlight.length+s.frames.length<MAX_IN_FLIGHT&&(s.decoder.decodeQueueSize||0)<DECODE_QUEUE){
     const sample=s.track.samples[s.index++];
     if(s.trackIndex===0){const rotation=await stabilization?.prepare(sample.timestamp);if(g!==generation||closed||failed)return;if(rotation)orientations.set(sample.timestamp,rotation);}
     const data=await movie.read(sample,s.trackIndex,s.index-1);if(g!==generation||closed||failed)return;
-    s.pending++;s.submitted++;s.maxInFlight=Math.max(s.maxInFlight,s.pending+s.frames.length);
-    s.submittedAt.set(sample.timestamp,performance.now());
+    s.inFlight.push({timestamp:sample.timestamp,submittedAt:performance.now()});s.submitted++;s.maxInFlight=Math.max(s.maxInFlight,s.inFlight.length+s.frames.length);
     s.decoder.decode(new EncodedVideoChunk({type:sample.key?'key':'delta',timestamp:sample.timestamp,duration:sample.duration,data}));
    }
-   if(s.index===s.track.samples.length&&!s.flushed&&g===generation&&!closed&&!failed){s.flushed=true;await s.decoder.flush();if(g===generation)s.done=true;}
+   if(s.index===s.track.samples.length&&!s.flushed&&g===generation&&!closed&&!failed){s.flushed=true;await s.decoder.flush();if(g===generation){s.done=true;s.inFlight.splice(0).forEach(input=>skip(s,input));}}
   }catch(error){if(g===generation)fail(error);}finally{s.reading=false;}})();
  }
  function seek(seconds){
@@ -37,8 +41,8 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   const g=generation;
   try { for(const [trackIndex,track] of movie.tracks.entries()){
    let index=0;for(let i=0;i<track.samples.length;i++){if(track.samples[i].timestamp/1e6>target)break;if(track.samples[i].key)index=i;}
-   const s={track,trackIndex,index,pending:0,frames:[],reading:false,flushed:false,done:false,submitted:0,decoded:0,maxInFlight:0,submittedAt:new Map(),decodeMilliseconds:0,maxDecodeMilliseconds:0};
-   s.decoder=new VideoDecoder({output(frame){if(g!==generation||closed||failed){frame.close();return;}s.pending=Math.max(0,s.pending-1);s.decoded++;const submittedAt=s.submittedAt.get(frame.timestamp);if(submittedAt!==undefined){const elapsed=performance.now()-submittedAt;s.decodeMilliseconds+=elapsed;s.maxDecodeMilliseconds=Math.max(s.maxDecodeMilliseconds,elapsed);s.submittedAt.delete(frame.timestamp);}if((frame.timestamp+(frame.duration||33367))/1e6<=target){frame.close();if(trackIndex===0)orientations.delete(frame.timestamp);}else{s.frames.push(frame);}pump(s,g);},error(error){if(g===generation)fail(error);}});
+   const s={track,trackIndex,index,inFlight:[],frames:[],reading:false,flushed:false,done:false,submitted:0,decoded:0,skipped:0,maxInFlight:0,decodeMilliseconds:0,maxDecodeMilliseconds:0};
+   s.decoder=new VideoDecoder({output(frame){if(g!==generation||closed||failed){frame.close();return;}s.decoded++;const input=takeInput(s,frame.timestamp);if(input?.timestamp===frame.timestamp){const elapsed=performance.now()-input.submittedAt;s.decodeMilliseconds+=elapsed;s.maxDecodeMilliseconds=Math.max(s.maxDecodeMilliseconds,elapsed);}if((frame.timestamp+(frame.duration||33367))/1e6<=target){frame.close();if(trackIndex===0)orientations.delete(frame.timestamp);}else{s.frames.push(frame);}pump(s,g);},error(error){if(g===generation)fail(error);}});
    streams.push(s);s.decoder.configure(configs[trackIndex]);
    s.decoder.ondequeue=()=>pump(s,g);
   }} catch(error){fail(error);throw error;}
@@ -101,6 +105,6 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   const request=++playRequest;return audio.unlock().then(()=>{if(request===playRequest&&!closed&&!failed)begin();});
  },pause(){playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,
  setMuted(value){audio.setMuted(value);},setVolume(value){audio.setVolume(value);},setViewRotation(value){audio.setViewRotation(value);},setAudioMode(mode){const replay=ended;if(audio.select(mode,mediaClock)){seek(mediaClock);ended=replay;}},
- getDiagnostics(){return {version:7,audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,pending:s.pending,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
+ getDiagnostics(){return {version:7,audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,skipped:s.skipped,pending:s.inFlight.length,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
  close(){closed=true;playRequest++;generation++;audio?.close();stabilization?.close();orientations.clear();cancelAnimationFrame(raf);dispose();movie.close();shown.forEach(f=>f.close());shown=[];}};
 }

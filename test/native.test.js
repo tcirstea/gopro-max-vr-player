@@ -37,7 +37,7 @@ test('decoder backpressure bounds retained inputs even if codec never emits',asy
 
 // Simulates codecs whose requests dequeue immediately but outputs are held by
 // the hardware until a batch is available (unlike immediate-output mocks).
-async function delayedHarness(run,{initialTime=0,file=fixture({counts:[100,100]}),skip=()=>false,durations=true}={}){
+async function delayedHarness(run,{initialTime=0,file=fixture({counts:[100,100]}),movie=null,skip=()=>false,durations=true}={}){
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
  const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
  const decoders=[],allFrames=[],presented=[];let callback;
@@ -51,7 +51,7 @@ async function delayedHarness(run,{initialTime=0,file=fixture({counts:[100,100]}
  Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(x){Object.assign(this,x);}},requestAnimationFrame:cb=>{callback=cb;return 1;},cancelAnimationFrame:()=>{}});
  const settle=()=>new Promise(r=>setImmediate(r));
  let p;
- try{p=await createNativePlayer(file,{initialTime,onFrames:(a,b)=>{assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({p,decoders,allFrames,presented,tick:n=>callback(n),settle});}
+ try{p=await createNativePlayer(file,{initialTime,preparedMovie:movie,onFrames:(a,b)=>{assert.equal(a.timestamp,b.timestamp);presented.push(a.timestamp);}});await settle();await run({p,decoders,allFrames,presented,tick:n=>callback(n),settle});}
  finally{p?.close();assert.ok(allFrames.every(f=>f.closed));Object.assign(globalThis,saved);}
 }
 test('delayed outputs beyond eight inputs can progress; only one paired upload per animation frame',async()=>{
@@ -124,6 +124,24 @@ test('a finished track never ends the clip while its partner is still flushing t
   assert.equal(p.playing,false);assert.equal(p.getDiagnostics().state.currentTime,4);assert.equal(presented.at(-1),3960000);
   assert.equal(p.getDiagnostics().counters.unpairedFrames,0);assert.equal(presented.length+p.getDiagnostics().counters.droppedPairs,100,'no pair is lost');
  });
+});
+
+for(const [name,skip] of [['every tenth picture of track 0',(track,time)=>track===0&&time/40000%10===5],['twenty consecutive pictures of track 1, repeatedly',(track,time)=>track===1&&time/40000%60>=40]])test(`skipping ${name} never exhausts the in-flight budget`,async()=>{
+ await delayedHarness(async({p,decoders,presented,tick,settle})=>{
+  let now=0;p.play();
+  for(;now<30000&&p.playing;now+=40){decoders.forEach(d=>d.emit(4));await settle();tick(now);assert.ok(decoders.every(d=>d.chunks.length<=24));}
+  const d=p.getDiagnostics(),lost=d.tracks.map((_,track)=>Array.from({length:600},(_,i)=>skip(track,i*40000)).filter(Boolean).length);
+  assert.equal(p.playing,false,`stalled at ${d.state.mediaClock}`);assert.equal(d.state.currentTime,24);
+  assert.ok(presented.every(time=>!skip(0,time)&&!skip(1,time)));assert.ok(d.tracks.every(t=>t.maxInFlight<=24));
+  assert.deepEqual(d.tracks.map(t=>[t.submitted,t.decoded,t.skipped,t.pending]),lost.map(n=>[600,600-n,n,0]),'every input is accounted for');
+ },{file:fixture({counts:[600,600]}),skip});
+});
+test('repeated and zero-duration timestamps keep an exact in-flight count',async()=>{
+ const movie=await demuxNative(fixture({counts:[100,100]}));for(const track of movie.tracks)track.samples.forEach((s,i)=>{s.timestamp=(i>>1)*80000;s.duration=i&1?80000:0;});
+ await delayedHarness(async({decoders,p,settle})=>{
+  for(let i=0;i<6;i++){decoders.forEach(d=>d.emit(1));await settle();const {tracks}=p.getDiagnostics();
+   assert.deepEqual(tracks.map(t=>t.pending),decoders.map(d=>d.chunks.length));assert.ok(tracks.every(t=>t.pending+t.bufferedFrames<=24&&!t.skipped));}
+ },{movie});
 });
 
 test('decoder failure releases input and cannot be revived by seek or play',async()=>{
