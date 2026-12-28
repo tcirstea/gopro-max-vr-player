@@ -280,7 +280,9 @@ export function createRenderer(canvas) {
           next.updateRenderState({baseLayer:new XRWebGLLayer(next,gl)});
           referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
           if(desktopMirror)mirrorChanged();
-          next.addEventListener('visibilitychange',()=>{if(session===next){xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;pendingRecenter=false;if(next.visibilityState!=='visible')clearMirror();}});
+          // No XR frame runs while hidden, so a Reset view from the computer stays
+          // pending until the headset is worn again.
+          next.addEventListener('visibilitychange',()=>{if(session===next){xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;if(next.visibilityState!=='visible')clearMirror();}});
           next.requestAnimationFrame(xrDraw);
         }catch(error){
           // Preserve the original setup error even if runtime cleanup also fails.
