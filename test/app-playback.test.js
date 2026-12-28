@@ -87,6 +87,20 @@ test('seeking past the end of the playlist stops on the last ordinary clip inste
  assert.equal(h.text('playlist-position'),'2 / 2');assert.equal(h.video.currentTime,20);assert.equal(h.video.plays,0);assert.equal(h.video.paused,true);assert.equal(h.text('play'),'Play');
  await h.context.togglePlayback();assert.equal(h.video.currentTime,0,'Play still replays the last clip on request');assert.equal(h.text('play'),'Pause');
 });
+test('crossing into the end of the last native clip leaves playback stopped',async()=>{
+ const h=setup();await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ h.players[0].currentTime=18;await h.context.seekRelative(60);
+ assert.equal(h.text('playlist-position'),'3 / 3');assert.equal(h.players[1].options.initialTime,20);
+ assert.equal(h.players[1].playing,false);assert.equal(h.text('play'),'Play');
+});
+test('a failed seek and failed restoration leave only playlist navigation available',async()=>{
+ let opens=0;
+ const h=setup({inspect:async()=>{if(++opens>1)throw Error('file unreadable');return {nativeCandidate:true,tracks:[]};}});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();h.players[0].currentTime=18;
+ await h.context.seekRelative(5);assert.match(h.text('status'),/Seeking failed/);
+ assert.equal(h.el('play').disabled,true);assert.equal(h.text('play'),'Play');assert.equal(h.el('seek').disabled,true);
+ await h.context.togglePlayback();assert.equal(h.video.plays,0);assert.equal(h.el('next').disabled,false);
+});
 test('ordinary videos decode their first frame before Play is pressed',()=>{
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
  assert.match(html,/<video id="video"[^>]* preload="auto"/,'Chrome reports a clip ready without any drawable frame when only metadata is preloaded');
@@ -153,6 +167,22 @@ test('a new selection opens paused with its controls visible, even after a playl
 /** Hold native play() the way a pending audio-context unlock does; release() lets it start. */
 function slowStart(player){let release;const unlocked=new Promise(resolve=>release=resolve);const play=player.play.bind(player);let canceled=false;
  player.play=()=>unlocked.then(()=>canceled||player.closed?undefined:play());const pause=player.pause.bind(player);player.pause=()=>{canceled=true;pause();};player.release=release;}
+test('Pause while native Play is waiting cancels it and the next clip stays paused',async()=>{
+ const h=setup({native:slowStart});await h.context.setPlaylist(natives);
+ const playback=h.context.togglePlayback();h.players[0].notify();assert.equal(h.text('play'),'Pause');
+ h.el('canvas').emit('xrtoggleplay');assert.equal(h.text('play'),'Play');
+ const next=h.context.selectClip(1);await settle();h.players.forEach(p=>p.release());await Promise.all([playback,next]);
+ assert.equal(h.players[1].playing,false);assert.equal(h.text('play'),'Play');
+});
+test('an interrupted native start cannot override the next Play on the same clip',async()=>{
+ const h=setup();await h.context.setPlaylist(natives);const player=h.players[0],play=player.play;
+ let reject;player.play=()=>new Promise((_,no)=>reject=no);
+ const start=h.context.togglePlayback();player.play=play;
+ await h.context.togglePlayback();assert.equal(player.playing,false);
+ await h.context.togglePlayback();assert.equal(player.playing,true);
+ const status=h.text('status');reject(Error('late error'));await start;
+ assert.equal(h.text('status'),status);assert.equal(h.text('play'),'Pause');
+});
 test('switching clips while native playback is still starting keeps playing',async()=>{
  const h=setup({native:slowStart});await h.context.setPlaylist(natives);
  h.context.togglePlayback();const next=h.context.selectClip(1);await settle();assert.equal(h.players[1].playing,false);
@@ -180,6 +210,42 @@ test('a play request that Pause interrupts is not reported as blocked and does n
 test('canceling a pending cross-clip seek by sorting no longer leaves the page saying it is seeking',async()=>{
  const h=setup({readDuration:()=>new Promise(()=>{})});await h.context.setPlaylist(natives);h.players[0].currentTime=18;
  h.context.seekRelative(5);assert.match(h.text('status'),/^Seeking across/);h.context.sortPlaylist('size',true);await settle();assert.match(h.text('status'),/canceled/);
+});
+function loseGraphics(h){
+ h.el('canvas').emit('webglcontextlost',{preventDefault(){}});
+ h.el('canvas').emit('webglcontextrestored');
+}
+test('a failed browser texture upload stops sound and still allows skipping to the next clip',async()=>{
+ const h=setup();await openAt(h,clips,3,{playing:true});
+ h.el('canvas').emit('rendererror',{detail:'upload failed'});
+ assert.equal(h.video.paused,true);assert.equal(h.el('play').disabled,true);
+ assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/upload failed/);
+ h.video.opened();assert.equal(h.el('play').disabled,true);
+ assert.equal(h.el('next').disabled,false);await h.context.selectClip(1);h.video.opened();
+ await h.context.togglePlayback();assert.equal(h.text('playlist-position'),'2 / 3');assert.equal(h.video.paused,false);
+});
+test('graphics loss stops media and prevents Play, Next and new clips behind a blank viewer',async()=>{
+ for(const files of [clips,natives]){
+  const h=setup();await h.context.setPlaylist(files);if(files===clips)h.video.opened();
+  await h.context.togglePlayback();loseGraphics(h);
+  if(files===clips){assert.equal(h.video.paused,true);assert.deepEqual(h.revoked,['blob:1']);}
+  else assert.equal(h.players[0].closed,true);
+  const plays=h.video.plays,players=h.players.length;
+  h.el('canvas').emit('xrtoggleplay');h.el('next').emit('click');await h.context.setPlaylist(clips);
+  await h.context.selectClip(1,true);h.video.opened();await h.context.togglePlayback();await settle();
+  assert.equal(h.video.plays,plays);assert.equal(h.players.length,players);
+  assert.equal(h.el('play').disabled,true);assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/Reload this page/);
+ }
+});
+test('late inspection and browser readiness after graphics loss cannot resume autoplay',async()=>{
+ let finish;
+ const h=setup({inspect:async file=>file===natives[0]?new Promise(resolve=>finish=resolve):{tracks:[],videoTracks:[{}]}});
+ await h.context.setPlaylist([clips[0],natives[0]]);const pending=h.context.selectClip(1,true);
+ loseGraphics(h);finish({nativeCandidate:true,tracks:[]});await pending;
+ assert.equal(h.players.length,0);assert.equal(h.el('play').disabled,true);assert.match(h.text('status'),/Reload this page/);
+ const flat=setup();await flat.context.setPlaylist(clips);await flat.context.selectClip(1,true);
+ loseGraphics(flat);flat.video.opened();flat.video.seekDone();await settle();
+ assert.equal(flat.video.plays,0);assert.equal(flat.el('play').disabled,true);assert.match(flat.text('status'),/Reload this page/);
 });
 test('a page kept in memory for Back only pauses, and the player still works when it returns',async()=>{
  for(const files of [clips,natives]){
