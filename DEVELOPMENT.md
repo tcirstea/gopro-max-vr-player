@@ -26,7 +26,7 @@ Before committing, run `npm test`, `git diff --check`, and `node --check` on cha
 
 ## Current limits
 
-- **Unverified end-to-end native playback:** real WebCodecs decode, GPU rendering, full-resolution performance, browser seeking and headset sessions still need testing on target devices.
+- **Native playback has been tested on few setups:** in the browser and in VR through Quest Link on Windows. Performance directly in the standalone Quest browser has not been tested. Automated tests mock WebCodecs, GPU rendering and headset sessions, so sustained full-resolution performance and other devices still need testing.
 - Native stereo/spatial audio and GPMF relative-orientation stabilization are implemented experimentally. Actual A/V listening, headset localization and general orientation conventions still need device validation. Absolute horizon leveling and optical-flow seam correction are not implemented. Basic duplicated-overlap blending is implemented, but visual seam quality is not production-validated.
 - Native demux rejects reordered presentation timestamps, nonzero edit-list offsets, unsupported sample descriptions and dimensions. It is not a general-purpose MP4 demuxer. MAX2 compatibility is not claimed.
 - Renderer math also has a 2272×736 template, but the current native demux path does **not** accept that mode yet.
@@ -44,7 +44,7 @@ Never commit camera originals; common video extensions are ignored. A private so
 1. Verify actual native playback and seeking using suitable test media on supported desktop browsers; compare orientation and seams with a trusted export.
 2. Exercise rapid source switching, pause/resume, repeated seeks, end-of-file, decoder failure, context loss, GPU texture limits and long-file memory behavior.
 3. Validate real-time dual decoding at full resolution, mobile thermal behavior and browser/OS/device compatibility.
-4. Test actual headset WebXR sessions, per-eye views, recentering, session interruption and exit/reentry.
+4. Test headset WebXR sessions beyond Quest Link on Windows, including per-eye views, recentering, session interruption and exit/reentry.
 5. Validate synchronized native audio and telemetry-based stabilization on the target device; expand container/mode support only with verified fixtures.
 
 ## Playback diagnostics
