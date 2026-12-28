@@ -10,7 +10,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
  const configs=movie.tracks.map(t=>({...t.config,hardwareAcceleration:'prefer-hardware',optimizeForLatency:true}));
  try{for(const config of configs){const result=await VideoDecoder.isConfigSupported(config);if(!result.supported)throw new Error(`This device cannot decode ${config.codec} at ${config.codedWidth} × ${config.codedHeight} through WebCodecs. Try a browser/OS with hardware HEVC support.`);}}catch(error){movie.close();throw error;}
  let audio=null,stabilization=null,playRequest=0;const orientations=new Map();
- let generation=0,closed=false,playing=false,buffering=false,currentTime=0,target=0,mediaClock=0,lastTick=null,streams=[],shown=[],shownEnd=0,raf=0,failed=false;
+ let generation=0,closed=false,playing=false,buffering=false,ended=false,currentTime=0,target=0,mediaClock=0,lastTick=null,streams=[],shown=[],shownEnd=0,raf=0,failed=false;
  const stats={presentedPairs:0,droppedPairs:0,unpairedFrames:0,bufferingEvents:0,seeks:0,uploadMilliseconds:0,maxUploadMilliseconds:0,animationTicks:0,maxAnimationGapMilliseconds:0};
  const notify=()=>onState({playing,buffering,preparing:movie.getInputState().preparing,inputStrategy:movie.getInputState().strategy,currentTime,duration:movie.duration,audio:audio?.state});
  const dispose=()=>{for(const s of streams){if(s.decoder.state!=='closed')s.decoder.close();s.frames.forEach(f=>f.close());}streams=[];};
@@ -31,7 +31,8 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   }catch(error){if(g===generation)fail(error);}finally{s.reading=false;}})();
  }
  function seek(seconds){
-  if(closed||failed)return;playRequest++;generation++;dispose();orientations.clear();movie.reset();stabilization?.reset();stats.seeks++;target=Math.max(0,Math.min(movie.duration-0.000001,Number(seconds)||0));currentTime=mediaClock=target;lastTick=null;buffering=playing;shownEnd=target;audio?.seek(target);
+  // A play() still waiting for the audio device starts from the new position.
+  if(closed||failed)return;ended=false;generation++;dispose();orientations.clear();movie.reset();stabilization?.reset();stats.seeks++;target=Math.max(0,Math.min(movie.duration-0.000001,Number(seconds)||0));currentTime=mediaClock=target;lastTick=null;buffering=playing;shownEnd=target;audio?.seek(target);
   shown.forEach(f=>f.close());shown=[];
   const g=generation;
   try { for(const [trackIndex,track] of movie.tracks.entries()){
@@ -76,7 +77,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    if(next){try{const start=performance.now();onFrames(...next,{stabilization:orientations.get(next[0].timestamp)||null});orientations.delete(next[0].timestamp);const cost=performance.now()-start;stats.uploadMilliseconds+=cost;stats.maxUploadMilliseconds=Math.max(stats.maxUploadMilliseconds,cost);shown.forEach(f=>f.close());shown=next;shownEnd=Math.min(...next.map(end),movie.duration);currentTime=next[0].timestamp/1e6;stats.presentedPairs++;notify();}catch(error){next.forEach(f=>f.close());fail(error);}}
    mediaClock=desired;
    if(playing&&!failed){
-    if(shownEnd>=movie.duration-.000002&&mediaClock>=movie.duration-.000002){playing=false;buffering=false;currentTime=movie.duration;audio?.pause(movie.duration);notify();}
+    if(shownEnd>=movie.duration-.000002&&mediaClock>=movie.duration-.000002){playing=false;buffering=false;ended=true;currentTime=movie.duration;audio?.pause(movie.duration);notify();}
     else if(mediaClock>=bufferedEnd-.000002)setBuffering(true);
     if(!buffering)audio?.schedule(mediaClock,videoEnd);
    }
@@ -90,11 +91,11 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
  // The renderer can drive this from its active window/XR loop instead.
  return {advance:tick,duration:movie.duration,get currentTime(){return Math.min(movie.duration,Math.max(target,playing&&!buffering&&audio.available?audio.clock():mediaClock));},get playing(){return playing;},get audioState(){return audio.state;},play(){
   if(closed||failed||playing)return;
-  const begin=()=>{if(currentTime>=movie.duration)seek(0);mediaClock=Math.max(target,currentTime);lastTick=null;playing=true;setBuffering(true);notify();};
+  const begin=()=>{if(ended||currentTime>=movie.duration)seek(0);mediaClock=Math.max(target,currentTime);lastTick=null;playing=true;setBuffering(true);notify();};
   if(!audio.available){begin();return;}
   const request=++playRequest;return audio.unlock().then(()=>{if(request===playRequest&&!closed&&!failed)begin();});
  },pause(){playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,
- setMuted(value){audio.setMuted(value);},setVolume(value){audio.setVolume(value);},setViewRotation(value){audio.setViewRotation(value);},setAudioMode(mode){if(audio.select(mode,mediaClock))seek(mediaClock);},
+ setMuted(value){audio.setMuted(value);},setVolume(value){audio.setVolume(value);},setViewRotation(value){audio.setViewRotation(value);},setAudioMode(mode){const replay=ended;if(audio.select(mode,mediaClock)){seek(mediaClock);ended=replay;}},
  getDiagnostics(){return {version:7,audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,pending:s.pending,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
  close(){closed=true;playRequest++;generation++;audio?.close();stabilization?.close();orientations.clear();cancelAnimationFrame(raf);dispose();movie.close();shown.forEach(f=>f.close());shown=[];}};
 }

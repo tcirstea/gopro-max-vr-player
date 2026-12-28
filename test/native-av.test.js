@@ -88,3 +88,31 @@ test('live native position samples the audio clock between render frames',async(
   player.pause();assert.ok(Math.abs(player.currentTime-.06)<1e-7);
  });
 });
+
+// Hold the audio device's start-up open, as a real AudioContext.resume() can.
+function deferResume(){let release;AudioContext.prototype.resume=function(){return new Promise(resolve=>{release=()=>{this.state='running';resolve();};});};return async pending=>{release();await pending;};}
+const decodeAll=async(videos,settle)=>{for(let i=0;i<10;i++){videos.slice(-2).forEach(v=>v.emit(Infinity));await settle();}};
+for(const [name,act,expected] of [['a seek',p=>p.seek(1),1],['a backward seek after another',p=>{p.seek(3);p.seek(.5);},.5],['an audio-mode change',p=>p.setAudioMode('stereo'),0]])test(`${name} while Play waits for the audio device keeps the play request`,async()=>{
+ await harness(async({player,videos,contexts,tick,settle})=>{
+  videos.forEach(v=>v.emit());await settle();tick(0);const release=deferResume(),pending=player.play();
+  act(player);assert.equal(player.playing,false,'playback still waits for the device');await release(pending);
+  assert.equal(player.playing,true);assert.equal(player.currentTime,expected);
+  await decodeAll(videos,settle);tick(1);contexts[0].currentTime=.1;tick(101);
+  assert.ok(player.currentTime>expected,'the clock runs from the new position');
+ });
+});
+for(const [name,act] of [['pause',p=>p.pause()],['seek then pause',p=>{p.seek(1);p.pause();}],['close',p=>p.close()],['decoder failure',(p,videos)=>videos[0].o.error(new Error('Decode failed'))]])test(`${name} while Play waits for the audio device cancels the play request`,async()=>{
+ await harness(async({player,videos,tick,settle})=>{
+  videos.forEach(v=>v.emit());await settle();tick(0);const release=deferResume(),pending=player.play();
+  act(player,videos);await release(pending);await settle();assert.equal(player.playing,false);
+ });
+});
+test('replay from the end survives an audio-mode change before or during audio start-up',async()=>{
+ for(const during of [false,true])await harness(async({player,videos,contexts,tick,settle})=>{
+  player.seek(3.9);await decodeAll(videos,settle);await player.play();await settle();
+  for(let i=0;i<20&&player.playing;i++){contexts[0].currentTime+=.05;tick(i*50);await settle();}
+  assert.equal(player.playing,false);assert.equal(player.getDiagnostics().state.currentTime,4);
+  if(!during)player.setAudioMode('stereo');const release=deferResume(),pending=player.play();if(during)player.setAudioMode('stereo');await release(pending);
+  assert.equal(player.playing,true);assert.equal(player.currentTime,0,'the clip restarts instead of ending again at once');
+ });
+});
