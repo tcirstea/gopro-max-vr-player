@@ -38,6 +38,14 @@ export function createRenderer(canvas) {
   let stereoFlat=false,desktopEye=0,planarEyes=null;
   const planarTextures=[];let planarWidth=0,planarHeight=0;
   let desktopMirror=false,mirrorPainted=false,mirrorQuality='performance',mirrorLimits=null;
+  // Losing the context destroys the program and all textures, and nothing here
+  // rebuilds them. A context the browser restores would only draw black, so stay
+  // stopped until the page is reloaded. The page shows the same wording.
+  const CONTEXT_LOST='Graphics context lost. Reload this page to restore the viewer.';
+  let contextLost=false;
+  const isLost=()=>contextLost||gl.isContextLost();
+  const reportLoss=()=>canvas.dispatchEvent(new CustomEvent('rendererror',{detail:CONTEXT_LOST}));
+  function requireContext(){if(isLost())throw new Error(CONTEXT_LOST);}
   const panelError=error=>canvas.dispatchEvent(new CustomEvent('xrerror',{detail:`VR controls: ${error.message}`}));
   function togglePanel(input,reveal=false){
     try{
@@ -95,7 +103,7 @@ export function createRenderer(canvas) {
   // Never leave a stale headset frame exposed, or touch the XR layer here.
   function clearMirror(){
     if(!mirrorPainted)return;mirrorPainted=false;
-    if(gl.isContextLost())return;
+    if(isLost())return;
     const framebuffer=gl.getParameter(gl.FRAMEBUFFER_BINDING);
     try{gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);}
     finally{gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);}
@@ -135,13 +143,13 @@ export function createRenderer(canvas) {
     drawXRView(view,viewport);
   }
   function draw(time){
-    requestAnimationFrame(draw);if(gl.isContextLost()||session)return;
+    requestAnimationFrame(draw);if(isLost()||session)return;
     frameCallback?.(time,false);uploadSource();reportView();const {w,h}=resizeDesktop();
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);render(w,h);
   }
   function xrDraw(time,frame){
     if(!session||(frame.session&&frame.session!==session))return;
-    session.requestAnimationFrame(xrDraw);if(gl.isContextLost())return;
+    session.requestAnimationFrame(xrDraw);if(isLost())return;
     xrControls.update(session,time);const pose=frame.getViewerPose(referenceSpace);
     if(!pose){viewDrag.rebase();xrPanel?.reset();clearMirror();return;}
     if(mode===2){flatView.update(pose.transform.matrix);pendingRecenter=false;}
@@ -203,22 +211,29 @@ export function createRenderer(canvas) {
   canvas.addEventListener('wheel',e=>{e.preventDefault();const time=e.timeStamp??performance.now();if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();lastWheelTime=time;zoom(e.deltaY,time);},{passive:false});
   canvas.addEventListener('keydown',e=>{if(e.defaultPrevented||e.isComposing||e.altKey||e.ctrlKey||e.metaKey||!['ArrowUp','ArrowDown','+','=','-'].includes(e.key))return;e.preventDefault();if(mode!==2)pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.key==='ArrowUp'?.1:e.key==='ArrowDown'?-.1:0)));const delta=e.key==='-'?100:['+','='].includes(e.key)?-100:0;if(delta)zoom(delta,e.timeStamp??performance.now());});
   canvas.addEventListener('keyup',e=>{if(['+','=','-'].includes(e.key))zoomDetents.release();});
-  canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();mirrorPainted=false;canvas.dispatchEvent(new CustomEvent('rendererror',{detail:'Graphics context lost. Reload the player to restore playback.'}));});
+  canvas.addEventListener('webglcontextlost',()=>{contextLost=true;mirrorPainted=false;reportLoss();});
   requestAnimationFrame(draw);
   function setMode(next){
     if(mode===next)return;
     endPointer();dragSource=null;viewDrag.reset();zoomDetents.reset();lastWheelTime=null;
     if(next===2)flatView.recenter();mode=next;
   }
-  const api={setSource(next,{projection='equirectangular'}={}){stereoFlat=false;planarEyes=null;source=next;setMode(projection==='flat'?2:0);dirty=true;stabilization=quaternionMatrix(IDENTITY_QUATERNION);},
+  const api={setSource(next,{projection='equirectangular'}={}){
+      stereoFlat=false;planarEyes=null;source=next;setMode(projection==='flat'?2:0);dirty=true;stabilization=quaternionMatrix(IDENTITY_QUATERNION);
+      // A browser video plays without the renderer. Repeat the loss after the page
+      // has announced the new source, or it would play behind a black picture.
+      if(isLost())Promise.resolve().then(reportLoss);
+    },
     // Both textures map to the same physical screen, one texture per XR eye.
     setStereoFlatSources(left,right){
+      requireContext();
       if(!left.width||!left.height||left.width!==right.width||left.height!==right.height)throw new Error('Stereo eyes must have matching dimensions.');
       upload(left,0);upload(right,1);planarEyes=null;
       stereoFlat=true;source=null;sourceAspect=left.width/left.height;setMode(2);dirty=false;
     },
     // Match the flat screen's geometry, but keep the input in three compact planes per eye.
     setStereoFlatYUV(width,height,eyes,colors){
+      requireContext();
       const {planes,bytes}=yuvLayout(width,height);
       if(!(width>0 && height>0 && eyes.length===2 && eyes.every(eye=>eye.byteLength===bytes)))
         throw new Error('Invalid spatial YUV frame.');
@@ -249,7 +264,7 @@ export function createRenderer(canvas) {
     },
     setStereoDesktopEye(eye){desktopEye=eye==='right'?1:0;},
     // Synchronous GPU upload. Caller retains ownership and may close frames immediately.
-    setMaxSources(first,second,options={}){const width=options.width??first.displayWidth??first.videoWidth??first.width;const height=options.height??first.displayHeight??first.videoHeight??first.height;const l=maxLayout(width,height);const secondWidth=second.displayWidth??second.videoWidth??second.width;const secondHeight=second.displayHeight??second.videoHeight??second.height;if(!options.width&&(secondWidth!==width||secondHeight!==height))throw new Error('MAX track frames must have matching dimensions.');if(width>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw new Error('This GPU cannot hold the MAX video textures.');if(gl.isContextLost())throw new Error('Graphics context is lost.');upload(first,0);upload(second,1);gl.uniform4f(loc('maxSize'),l.width,l.height,l.side,l.center);gl.uniform1f(loc('maxBlend'),l.blend);stabilization=quaternionMatrix(options.stabilization||IDENTITY_QUATERNION);source=null;stereoFlat=false;planarEyes=null;setMode(1);dirty=false;},
+    setMaxSources(first,second,options={}){requireContext();const width=options.width??first.displayWidth??first.videoWidth??first.width;const height=options.height??first.displayHeight??first.videoHeight??first.height;const l=maxLayout(width,height);const secondWidth=second.displayWidth??second.videoWidth??second.width;const secondHeight=second.displayHeight??second.videoHeight??second.height;if(!options.width&&(secondWidth!==width||secondHeight!==height))throw new Error('MAX track frames must have matching dimensions.');if(width>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw new Error('This GPU cannot hold the MAX video textures.');upload(first,0);upload(second,1);gl.uniform4f(loc('maxSize'),l.width,l.height,l.side,l.center);gl.uniform1f(loc('maxBlend'),l.blend);stabilization=quaternionMatrix(options.stabilization||IDENTITY_QUATERNION);source=null;stereoFlat=false;planarEyes=null;setMode(1);dirty=false;},
     // A single active render loop drives native media even when immersive XR
     // suppresses window animation frames; advance before texture/view upload.
     hideXRControls(){xrPanel?.reset();},
@@ -273,6 +288,7 @@ export function createRenderer(canvas) {
       if(xrTransition)return xrTransition;
       const operation=(async()=>{
         if(session){await session.end();return;}
+        requireContext();
         if(!navigator.xr)throw new Error('Immersive WebXR is unavailable. Use a supported headset browser over HTTPS or localhost.');
         const next=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
         let ended=false;
@@ -283,7 +299,8 @@ export function createRenderer(canvas) {
           clearMirror();session=null;referenceSpace=null;if(desktopMirror)mirrorChanged();canvas.dispatchEvent(new Event('vrend'));
         });
         try{
-          await gl.makeXRCompatible();
+          // Moving to the headset's GPU can itself lose the context.
+          try{await gl.makeXRCompatible();}finally{requireContext();}
           if(ended)return;
           const ref=await next.requestReferenceSpace('local');
           ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
@@ -324,7 +341,7 @@ export function createRenderer(canvas) {
       if(xrTransition)return;
       busy=true;syncButton();
       try{await api.enterVR();}
-      catch(error){canvas.dispatchEvent(new CustomEvent('xrerror',{detail:error.message}));}
+      catch(error){if(isLost())reportLoss();else canvas.dispatchEvent(new CustomEvent('xrerror',{detail:error.message}));}
       finally{busy=false;syncButton();}
     });
     canvas.addEventListener('vrend',syncButton);

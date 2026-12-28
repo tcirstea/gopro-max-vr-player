@@ -70,7 +70,8 @@ function load(file, autoplay = false) {
   sourceFPS = decoded = shown = stalls = decodeMS = 0;
   firstTime = lastTime = nextDue = null;
   for (const view of views) { view.width = 16; view.height = 9; }
-  renderer.setStereoFlatSources(...views);
+  // Throws after a graphics-context loss, when no decoded frame could be shown.
+  try { renderer.setStereoFlatSources(...views); } catch (error) { fail(error.message); return; }
   note('Opening the MOV and decoding both eyes…');
   metrics();
   const current = worker = new Worker(new URL('./decoder-worker.mjs?v=planar1', import.meta.url), {type:'module'});

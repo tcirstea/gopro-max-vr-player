@@ -30,3 +30,10 @@ test('lab leaves Enter VR to the shared renderer, including a headset connected 
  const h=harness(t);await settle();assert.equal(h.page.vr.disabled,true);assert.equal(h.support.checks,1,'one support check, not two');
  h.support.ok=true;h.xr.dispatchEvent(new Event('devicechange'));await settle();assert.equal(h.page.vr.disabled,false);
 });
+test('lab keeps asking for a reload after a graphics-context loss, even once it is restored',t=>{
+ const h=harness(t),worker=h.open();assert.equal(worker.sent[0].type,'open');
+ h.contextState.lost=true;h.page.view.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+ assert.match(h.status(),/Reload this page/);assert.equal(worker.terminated,true);
+ h.contextState.lost=false;h.open();assert.match(h.status(),/Reload this page/);
+ assert.equal(h.workers.length,1,'no decoder is started for a picture that cannot be shown');assert.equal(h.page.play.disabled,true);
+});
