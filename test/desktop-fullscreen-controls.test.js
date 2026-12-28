@@ -98,6 +98,33 @@ test('playlist modal pins controls, close restarts idle, and legacy hidden contr
   const h=harness();h.fullscreen(true);h.dialog.open=true;h.tick(2000);assert.ok(!h.hidden());h.dialog.open=false;h.dialog.emit('close');h.tick(2000);assert.ok(h.hidden());
   h.viewer.classList.add('controls-hidden');h.move(500,750);assert.ok(!h.hidden());assert.ok(!h.viewer.classList.contains('controls-hidden'));
 });
+test('choosing a clip in the gallery hides controls even though the browser reports the close later',()=>{
+  const h=harness();h.fullscreen(true);
+  const choose=()=>{
+    h.dialog.showModal();h.pointer(h.dialog,'pointerdown');h.pointer(h.dialog,'pointerup');
+    // Real dialogs queue the close event until after the page has hidden the controls.
+    h.dialog.open=h.dialog.modal=false;h.canvas.focus();h.controller.hide();assert.ok(h.hidden());h.dialog.emit('close');
+  };
+  choose();assert.ok(h.hidden(),'late close event');h.tick(10000);h.move(500,200);assert.ok(h.hidden());
+  h.canvas.emit('keydown',{key:' '});assert.ok(!h.hidden(),'a key reveals again');h.tick(2000);
+  h.move(500,750);assert.ok(!h.hidden());choose();h.pointer(h.canvas,'pointerdown');assert.ok(!h.hidden(),'a click reveals again');h.pointer(h.canvas,'pointerup');
+  // Closing the gallery without choosing still restarts the idle time.
+  h.dialog.showModal();h.dialog.close();h.tick(1999);assert.ok(!h.hidden());h.tick(1);assert.ok(h.hidden());
+  // A choice in one fullscreen visit does not affect the next.
+  h.move(500,750);choose();h.fullscreen(false);h.fullscreen(true);h.tick(2000);h.seek.emit('input');assert.ok(!h.hidden());
+});
+test('a playlist dropdown choice follows the page: hidden if it hides controls, otherwise visible and idle',()=>{
+  for(const pageHides of [true,false]){
+    const h=harness(),select=h.playlist;h.fullscreen(true);
+    select.addEventListener('change',()=>{if(pageHides){h.canvas.focus();h.controller.hide();}});
+    const pick=()=>{for(const type of ['input','change','click'])select.emit(type);};
+    h.pointer(select,'pointerdown');select.focus();h.pointer(select,'pointerup');pick();
+    assert.equal(h.hidden(),pageHides);if(pageHides)continue;
+    assert.equal(h.doc.activeElement,select,'focus is left where it was');h.tick(1999);assert.ok(!h.hidden());h.tick(1);assert.ok(h.hidden());
+    // The dock can idle away behind the open native list; choosing brings it back.
+    pick();assert.ok(!h.hidden());
+  }
+});
 test('external fullscreen exit and disposal close an open modal before reparenting so it can reopen',()=>{
   for(const finish of ['fullscreen-exit','dispose','pagehide']){
     const h=harness();h.fullscreen(true);h.dialog.showModal();assert.equal(h.dialog.modal,true);
