@@ -89,3 +89,11 @@ test('large right drags wrap full turns without changing center direction or acc
   near(h.renderer.getViewOrientation().slice(6),base.slice(6));assert.ok(Math.abs(h.uniforms.roll)<2*Math.PI);
  }finally{h.restore();}
 });
+
+test('large left drags wrap yaw like roll instead of accumulating unbounded',()=>{
+ const h=harness();try{
+  drag(h,0,(Math.PI*8+.3)/.004);near([h.uniforms.yaw],[.3]);
+  drag(h,0,-(Math.PI*10+.6)/.004);near([h.uniforms.yaw],[-.3]);
+  assert.ok(Math.abs(h.uniforms.yaw)<2*Math.PI);
+ }finally{h.restore();}
+});

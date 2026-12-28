@@ -11,7 +11,7 @@ function harness(hand='right'){
  const globals={requestAnimationFrame:f=>windowFrame=f,document:{getElementById:()=>null},navigator:{xr:{requestSession:async()=>session}},XRWebGLLayer:class{getViewport(){return {x:0,y:0,width:400,height:300};}}};
  for(const [k,v]of Object.entries(globals))Object.defineProperty(globalThis,k,{value:v,writable:true,configurable:true});
  const renderer=createRenderer(canvas),matrix=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],frame={getViewerPose:()=>({transform:{matrix},views:[{projectionMatrix:matrix,transform:{matrix}}]})};
- return {renderer,source,uniforms,wheel(deltaY,timeStamp){events.wheel({deltaY,timeStamp,preventDefault(){}});windowFrame(timeStamp);},key(key,timeStamp){events.keydown({key,timeStamp,preventDefault(){}});windowFrame(timeStamp);},release(){events.keyup({key:'+'});},tick:t=>xrFrame(t,frame),restore(){for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}}};
+ return {renderer,source,uniforms,wheel(deltaY,timeStamp,extra={}){const event={deltaY,timeStamp,prevented:false,preventDefault(){this.prevented=true;},...extra};events.wheel(event);windowFrame(timeStamp);return event;},key(key,timeStamp){events.keydown({key,timeStamp,preventDefault(){}});windowFrame(timeStamp);},release(){events.keyup({key:'+'});},tick:t=>xrFrame(t,frame),restore(){for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}}};
 }
 test('renderer wheel detents pause at old bounds/default and continue to expanded hard limits',()=>{
  const h=harness();try{
@@ -46,5 +46,16 @@ for(const hand of ['right','left'])test(`renderer ${hand} stick stops for 500ms,
   h.tick(time=at+499);assert.equal(h.uniforms.fov,mark);h.tick(time=at+500);assert.ok(h.uniforms.fov>mark);
  }
  while(h.uniforms.fov<2.8&&time<15000)h.tick(time+=50);assert.equal(h.uniforms.fov,2.8);
+ }finally{h.restore();}
+});
+
+test('wheel line/page delta modes zoom like pixel notches; horizontal-only wheel is left alone',()=>{
+ const h=harness();try{
+  // Firefox reports a wheel notch as deltaY 3 in line mode, not ~100 pixels.
+  h.wheel(-3,0,{deltaMode:1});assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.12))<1e-10);
+  h.renderer.reset();h.wheel(-1,1000,{deltaMode:2});assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.4))<1e-10);
+  const before=h.uniforms.fov,event=h.wheel(0,2000,{deltaX:120});
+  assert.equal(event.prevented,false,'horizontal scroll/gesture is not consumed');
+  assert.equal(h.uniforms.fov,before);
  }finally{h.restore();}
 });

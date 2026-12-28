@@ -39,3 +39,11 @@ test('losing headset support never disables Exit VR, and disables Enter VR once 
   await h.deviceChange(true);assert.equal(h.button.disabled,false,finish);await h.click();assert.equal(h.sessions.length,2);
  }
 });
+
+test('a rejected first support check does not leave Enter VR dead, and programmatic entry syncs the button',async t=>{
+ const h=harness(t);h.answers[0].reject(Error('blocked'));await settle();
+ assert.equal(h.button.disabled,false);assert.equal(h.button.title,'Enter immersive headset view');
+ await h.renderer.enterVR();assert.equal(h.button.textContent,'Exit VR');assert.equal(h.button.disabled,false);
+ assert.equal(h.button.title,'Exit immersive headset view');
+ await h.renderer.enterVR();assert.equal(h.button.textContent,'Enter VR');assert.equal(h.button.disabled,false);
+});

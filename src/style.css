@@ -32,3 +32,7 @@
 #viewer.fullscreen-controls-hidden .viewer-top,#viewer.fullscreen-controls-hidden .crosshair{visibility:hidden}
 #viewer.fullscreen-controls-hidden canvas{cursor:none}
 @media(max-width:650px){#viewer.desktop-fullscreen #fullscreen-controls{left:8px;right:8px;bottom:max(8px,env(safe-area-inset-bottom));padding:10px;max-height:calc(100% - 16px)}#fullscreen-controls .transport{gap:8px}#fullscreen-controls #seek{flex-basis:100%;order:1}#fullscreen-controls button{padding:11px 12px}}
+
+/* Flat video cannot be dragged or rolled; do not promise a grab. The
+   fullscreen idle rule above still wins and hides the cursor entirely. */
+canvas.flat-view,canvas.flat-view:active{cursor:default}

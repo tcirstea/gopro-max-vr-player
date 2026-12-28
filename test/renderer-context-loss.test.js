@@ -39,10 +39,15 @@ test('opening a browser video after the loss repeats the message after the page 
  h.renderer.setSource({},{projection:'flat'});h.messages.push(['page','Video decoded locally']);
  await settle();assert.equal(h.messages.length,2);assert.match(h.messages.at(-1)[1],RELOAD);
 });
-test('an immersive session stops drawing after the loss but can still be left',async t=>{
+test('an immersive session stops drawing after the loss and is ended for the wearer',async t=>{
  const h=harness(t);await h.renderer.enterVR();h.xrFrame();assert.equal(h.draws,1);
- h.lose();h.restore();h.xrFrame();assert.equal(h.draws,1);assert.equal(h.ticks,1);
- h.button.dispatchEvent(new Event('click'));await settle();assert.equal(h.sessions[0].ends,1);assert.equal(h.button.textContent,'Enter VR');
+ h.lose();h.restore();await settle();
+ assert.equal(h.sessions[0].ends,1,'the dead session is ended without a desktop click');
+ assert.equal(h.button.textContent,'Enter VR');assert.equal(h.button.disabled,true);
+ assert.match(h.button.title,/Reload this page/);
+ h.xrFrame();assert.equal(h.draws,1);assert.equal(h.ticks,1);
+ h.button.dispatchEvent(new Event('click'));await settle();
+ assert.equal(h.sessions.length,1,'no new session starts until reload');assert.equal(h.sessions[0].ends,1);
 });
 test('Enter VR after the loss asks for a reload instead of starting a session',async t=>{
  const h=harness(t);h.lose();h.restore();h.messages.length=0;h.button.dispatchEvent(new Event('click'));await settle();

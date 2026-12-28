@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {installDesktopFullscreenControls} from '../src/desktop-fullscreen-controls.js';
 
 // Synthetic DOM and fake timers: no browser, media, real timers, or private files.
-function harness(){
+function harness({omitFullscreenButton=false}={}){
   let now=0,serial=0;const timers=new Map(),ids=new Map();
   class Node {
     constructor(id){this.id=id;this.children=[];this.listeners=new Map();this.attributes={};this.classes=new Set();this.classList={add:(...v)=>v.forEach(x=>this.classes.add(x)),remove:(...v)=>v.forEach(x=>this.classes.delete(x)),contains:v=>this.classes.has(v)};if(id)ids.set(id,this);}
@@ -36,6 +36,7 @@ function harness(){
   dialog.showModal=()=>{if(dialog.open&&!dialog.modal)throw Error('Dialog already open nonmodally');dialog.open=true;dialog.modal=true;dialog.focus();};
   doc.activeElement=canvas;
   const mainOrder=[...main.children],viewerOrder=[...viewer.children];
+  if(omitFullscreenButton)ids.delete('fullscreen');
   const controller=installDesktopFullscreenControls({document:doc,window:win,setTimeout:(fn,ms)=>{const id=++serial;timers.set(id,{fn,when:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
   function tick(ms){const end=now+ms;for(;;){const next=[...timers].filter(([,t])=>t.when<=end).sort((a,b)=>a[1].when-b[1].when)[0];if(!next)break;now=next[1].when;timers.delete(next[0]);next[1].fn();}now=end;}
   const fullscreen=value=>{doc.fullscreenElement=value?viewer:null;doc.emit('fullscreenchange');};
@@ -180,4 +181,14 @@ test('HTML, CSS and app wiring keep one accessible transport and hidden dock rea
   for(const id of ['play','seek','previous','next','muted','volume','fullscreen-controls','playback-controls'])assert.equal(html.match(new RegExp(`id="${id}"`,'g')).length,1);
   assert.match(html,/id="seek" aria-label="Seek video"/);assert.match(css,/#viewer\.fullscreen-controls-hidden #fullscreen-controls\{[^}]*visibility:hidden;pointer-events:none/);
   assert.match(css,/#fullscreen-controls \.viewer-bottom\{position:static/);assert.match(css,/safe-area-inset-bottom/);assert.match(app,/fullscreenControls\.hide\(\)/);assert.match(app,/revealControls:.*fullscreenControls\.reveal/);
+  assert.match(html,/id="fullscreen" aria-pressed="false"/);
+  assert.match(html,/<div class="crosshair" aria-hidden="true">/);
+  assert.match(html,/id="playlist-items" class="playlist-list" role="group" aria-label="Videos"/);
+});
+
+test('a page without the fullscreen button still gets working fullscreen controls',()=>{
+ const h=harness({omitFullscreenButton:true});
+ h.fullscreen(true);assert.deepEqual(h.dock.children,[h.actions,h.transport,h.playlist]);
+ h.tick(2000);assert.ok(h.hidden());
+ h.fullscreen(false);assert.deepEqual(h.main.children,h.mainOrder);assert.deepEqual(h.viewer.children,h.viewerOrder);
 });
