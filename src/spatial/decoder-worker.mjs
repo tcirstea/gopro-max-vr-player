@@ -16,9 +16,18 @@ async function loadCore(threads) {
   return makeDecoder({wasmBinary, wasmMemory, mainScriptUrlOrBlob: new URL(`./${variant}.mjs?v=planar1`, import.meta.url).href});
 }
 
-let core;
+let core, paired = false;
+// An ordinary HEVC track has no left/right views. FFmpeg then refuses the first
+// frame, and depending on threading reports that from either of these two steps
+// with the meaningless system text for its "no pixel format" value.
+function decoderError() {
+  const detail = core.UTF8ToString(core._sp_error());
+  if (paired || !/^(Submitting HEVC packet|No labeled MV-HEVC stereo views found):/.test(detail)) return detail;
+  const reason = detail.endsWith(': Argument list too long') ? '' : ` (${detail})`;
+  return `No left/right stereo pair could be decoded. Choose an original Apple spatial MOV; ordinary HEVC videos are not supported here.${reason}`;
+}
 function requireOK(result) {
-  if (result < 0) throw new Error(core.UTF8ToString(core._sp_error()));
+  if (result < 0) throw new Error(decoderError());
   return result;
 }
 self.onmessage = async ({data}) => {
@@ -38,6 +47,7 @@ self.onmessage = async ({data}) => {
       const demux = core._sp_demux_ms(), convert = core._sp_convert_ms();
       for (let i=0; i<Math.min(6, data.count); i++) {
         if (!requireOK(core._sp_next())) { ended = true; break; }
+        paired = true;
         const width = core._sp_width(), height = core._sp_height();
         const planar = Boolean(core._sp_planar()), colors = planar ? [core._sp_color(0),core._sp_color(1)] : null;
         const bytes = planar ? yuvLayout(width,height).bytes : width*height*4;
