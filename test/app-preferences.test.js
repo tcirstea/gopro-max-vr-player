@@ -7,13 +7,15 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-function harness({graphicsAvailable=true}={}){
+function harness({graphicsAvailable=true,restoredForm=false}={}){
  const elements=new Map(),players=[],pending=new Map();let resets=0,panelProvider;const mirrorChoices=[],mirrorQualityChoices=[];
  const element=id=>{if(!elements.has(id))elements.set(id,{textContent:'',hidden:false,disabled:false,value:0,checked:true,handlers:{},addEventListener(n,f){this.handlers[n]=f;},canPlayType:()=>'',pause(){},load(){},removeAttribute(){},replaceChildren(){}});return elements.get(id);};
  const context=vm.createContext({installDesktopFullscreenControls,resolvePlaylistSeek,readPlaylistSeekDuration,createNextClipPreloader,shouldPreloadNext,prepareNextClip:async()=>null,installKeyboardControls,createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS,AbortController,createPlaylistBrowser:()=>({render(){},close(){}}),readPlaylistMetadata:async()=>({}),createPlaylistThumbnail:async()=>null,document:{getElementById:element},window:{addEventListener(){}},URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},createRenderer:()=>{if(!graphicsAvailable)throw Error('WebGL unavailable');return {setDesktopMirror(value){mirrorChoices.push(value);},setDesktopMirrorQuality(value){mirrorQualityChoices.push(value);},setSource(){},setMaxSources(){},onXRPanelState(fn){panelProvider=fn;},reset(){resets++;}};},demoPanorama:()=>({}),formatTime:String,inspectFile:async f=>({nativeCandidate:!f.flat,tracks:[],videoTracks:[{}]}),createNativePlayer:async(f,callbacks)=>{
  const player={name:f.name,callbacks,closed:false,duration:10,audioState:{available:!f.silent,modes:f.silent?[]:f.stereo?['stereo']:['stereo','ambisonic'],mode:'stereo'},setMuted(v){this.muted=v;},setVolume(v){this.volume=v;},setAudioMode(v){this.audioState.mode=v;},close(){this.closed=true;}};players.push(player);
  if(f.pending)await new Promise(resolve=>pending.set(f.name,resolve));return player;
  }});
+ // Browsers may restore form controls on reload; audio choices are session-only.
+ if(restoredForm){element('muted').checked=false;element('volume').value=.3;element('audio-mode').value='ambisonic';}
  vm.runInContext(readFileSync(new URL('../src/app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),context);
  const change=(id,value,event='change')=>{element(id)[id==='muted'?'checked':'value']=value;element(id).handlers[event]();};
  const open=async(name,extra={})=>{await context.openFile({name,size:100,...extra});assert.doesNotMatch(element('status').textContent,/Cannot open/);};
@@ -122,4 +124,12 @@ test('flat visible help and mode label restore on demo and native frame transiti
  const h=harness();await h.open('flat.mp4',{flat:true});assert.equal(h.element('view-mode').textContent,'2D');assert.match(h.element('view-help').textContent,/Flat video/);
  h.element('demo').handlers.click();assert.equal(h.element('view-mode').textContent,'360°');assert.match(h.element('view-help').textContent,/Left-drag to pan/);
  await h.open('flat.mp4',{flat:true});await h.open('native.360');h.players.at(-1).callbacks.onFrames({},{});assert.equal(h.element('view-mode').textContent,'360°');assert.match(h.element('view-help').textContent,/Right-drag/);
+});
+test('reload starts muted at full volume with stereo despite restored form controls',async()=>{
+ const h=harness({restoredForm:true});
+ assert.equal(h.element('muted').checked,true);assert.equal(h.element('volume').value,1);
+ assert.equal(h.element('audio-mode').value,'stereo');assert.equal(h.panelState.muted,true);
+ assert.equal(h.element('video').muted,true);assert.equal(h.element('video').volume,1);
+ await h.open('one');assert.equal(h.players[0].muted,true);assert.equal(h.players[0].volume,1);
+ assert.equal(h.players[0].audioState.mode,'stereo');
 });

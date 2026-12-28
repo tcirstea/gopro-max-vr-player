@@ -1,4 +1,4 @@
-import {yuvLayout} from './yuv-color.mjs';
+import {yuvLayout} from './yuv-color.mjs?v=planar2';
 
 async function loadCore(threads) {
   const variant = threads > 1 ? 'decoder-mt' : 'decoder-core';
@@ -39,7 +39,7 @@ self.onmessage = async ({data}) => {
       FS.mount(WORKERFS, {blobs:[{name:'local.mov', data:data.file}]}, '/input');
       requireOK(core._sp_open(data.width, data.threads, Number(data.shader)));
       const fps = core._sp_fps();
-      self.postMessage({type:'opened', fps:fps > 0 ? fps : null});
+      self.postMessage({type:'opened', fps:Number.isFinite(fps) && fps > 0 ? fps : null});
     } else if (data.type === 'read' && core) {
       const started = performance.now();
       const list = [], transfer = [];

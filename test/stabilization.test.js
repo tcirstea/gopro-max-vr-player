@@ -142,3 +142,25 @@ test('telemetry that is not frame-aligned is still rejected',async()=>{
   const d=s.getDiagnostics();assert.equal(d.status,'unavailable',name);assert.match(d.reason,reason,name);assert.equal(await s.prepare(0),null,name);s.close();
  }
 });
+test('empty telemetry timescale and edit-list boxes report fixed reasons, not DataView errors',async()=>{
+ const stbl=box('stbl',box('stsd',words(0,1),box('gpmd',Buffer.alloc(8))));
+ const emptyMdhd=new File([box('moov',box('trak',box('mdia',box('minf',stbl),box('mdhd'))))],'synthetic.360');
+ const s=await createMaxStabilization(emptyMdhd,frames(2));
+ assert.equal(await s.prepare(0),null);assert.equal(s.getDiagnostics().reason,'Invalid telemetry timescale.');s.close();
+ const mdhd=box('mdhd',words(0,0,0,1000,2000));
+ const emptyElst=new File([box('moov',box('trak',box('mdia',mdhd,box('minf',stbl)),box('edts',box('elst'))))],'synthetic.360');
+ const t=await createMaxStabilization(emptyElst,frames(2));
+ assert.equal(await t.prepare(0),null);assert.equal(t.getDiagnostics().reason,'Truncated telemetry edit list.');t.close();
+});
+test('a canceled packet read does not fail a different packet waiting for the read slot',async()=>{
+ const file=fixture([packet([identity]),packet([axis(0,.1)],undefined,2),packet([axis(0,.2)],undefined,3)],{delta:40});
+ let abortOnce=true;
+ const s=await createMaxStabilization(file,frames(3),async(sample,index)=>{
+  if(index===1&&abortOnce){abortOnce=false;await new Promise(resolve=>setImmediate(resolve));throw new DOMException('Seek canceled','AbortError');}
+  return new Uint8Array(await file.slice(sample.offset,sample.offset+sample.size).arrayBuffer());
+ });
+ near(await s.prepare(0),identity);
+ const [canceled,waiting]=await Promise.all([s.prepare(40000),s.prepare(80000)]);
+ assert.equal(canceled,null);near(waiting,axis(0,.2),.0001);
+ assert.equal(s.getDiagnostics().enabled,true);s.close();
+});

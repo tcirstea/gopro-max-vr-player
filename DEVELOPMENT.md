@@ -22,6 +22,9 @@ Before committing, run `npm test`, `git diff --check`, and `node --check` on cha
 - `src/renderer.js`, `src/max-projection.js`, `src/flat-view.js`: panorama and flat-video rendering.
 - `src/playlist-*.js`, `src/next-clip-preload.js`: playlist, cross-video seeking and preparation.
 - `src/xr-*.js`, `src/keyboard-controls.js`, `src/zoom.js`: controls and VR panels.
+- `src/max-stabilization.js`, `src/gpmf.js`, `src/quaternion.js`: GPMF orientation stabilization.
+- `src/spatial/`: experimental Apple spatial MOV lab (its own page, worker and WASM decoder; the main player does not load it). See `src/spatial/README.md`.
+- `scripts/`: synthetic input benchmark and local stabilization verification helper.
 - `test/`: automated tests.
 
 ## Current limits

@@ -23,7 +23,7 @@ function harness(t){
  const saved=Object.fromEntries(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
  t.after(()=>{for(const k of Object.keys(globals)){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}});
  for(const [k,value] of Object.entries(globals))Object.defineProperty(globalThis,k,{value,configurable:true,writable:true});
- vm.runInThisContext(`(({createRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics})=>{${source}\n})`)({createRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics(){}});
+ vm.runInThisContext(`(({createRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics})=>{${source}\n})`)({createRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics(){throw new Error('synthetic download failure');}});
  return {page,workers,contextState,support,xr,status:()=>page.status.textContent,frame:(time=0)=>frame(time),open(){page.file.files=[{name:'synthetic.mov'}];page.file.onchange();return workers.at(-1);}};
 }
 test('lab leaves Enter VR to the shared renderer, including a headset connected later',async t=>{
@@ -40,4 +40,34 @@ test('lab keeps asking for a reload after a graphics-context loss, even once it 
 test('all lab modules use one cache version, so a visitor never mixes old and new copies',()=>{
  const versions=['index.html','spatial.mjs','decoder-worker.mjs'].map(name=>[...read(name).matchAll(/\?v=([\w-]+)/g)].map(([,v])=>v));
  assert.ok(versions.every(list=>list.length));assert.equal(new Set(versions.flat()).size,1);
+ // Every relative module the page and worker load must carry that version,
+ // including the diagnostics and color helpers.
+ for(const name of ['spatial.mjs','decoder-worker.mjs']){
+  const specifiers=[...read(name).matchAll(/(?:from\s+|import\(|new URL\()'`?(\.{1,2}\/[^'`]+)'/g)].map(([,s])=>s);
+  assert.ok(specifiers.length,name);
+  for(const specifier of specifiers)assert.match(specifier,/\?v=[\w-]+$/,`${name}: ${specifier}`);
+ }
+ assert.match(read('index.html'),/spatial\.css\?v=[\w-]+/);
+});
+test('lab reports a failed diagnostics save instead of throwing',t=>{
+ const h=harness(t);h.open();
+ h.page.diagnostics.onclick();
+ assert.match(h.status(),/Could not save the local diagnostics report/);
+});
+test('isolation service worker passes null-body statuses through and adds headers otherwise',async()=>{
+ const handlers={};
+ const self={addEventListener:(name,fn)=>handlers[name]=fn,location:{origin:'https://lab.test'},registration:{scope:'https://lab.test/src/spatial/'},skipWaiting(){},clients:{claim(){}}};
+ let upstream;
+ vm.runInNewContext(read('isolate.js'),{self,URL,Headers,Response,fetch:async()=>upstream});
+ const dispatch=async()=>{
+  const event={request:{method:'GET',mode:'cors',url:'https://lab.test/src/spatial/spatial.mjs'},result:null,respondWith(promise){this.result=promise;}};
+  handlers.fetch(event);return event.result;
+ };
+ upstream={type:'basic',status:304,headers:new Headers(),body:new ReadableStream()};
+ assert.equal(await dispatch(),upstream,'304 cannot be rebuilt with a body stream');
+ upstream=new Response('ok',{status:200});
+ const isolated=await dispatch();
+ assert.equal(isolated.headers.get('Cross-Origin-Embedder-Policy'),'require-corp');
+ assert.equal(isolated.headers.get('Cross-Origin-Opener-Policy'),'same-origin');
+ assert.equal(await isolated.text(),'ok');
 });

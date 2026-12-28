@@ -18,9 +18,10 @@ export function telemetrySamples(v,fileSize){
   const stbl=descend(v,trak,['mdia','minf','stbl']),sd=stbl&&descend(v,stbl,['stsd']);if(!sd||sd.start+8>sd.end)continue;
   const entries=children(v,sd.start+8,sd.end);if(!entries.some(e=>e.type==='gpmd'))continue;
   if(entries.length!==1||v.getUint32(sd.start+4)!==1)throw new Error('Unsupported telemetry descriptions.');
-  const mdhd=need(v,trak,['mdia','mdhd']),version=v.getUint8(mdhd.start);if(version>1||mdhd.start+(version?32:20)>mdhd.end)throw new Error('Invalid telemetry timescale.');
+  const mdhd=need(v,trak,['mdia','mdhd']);if(mdhd.start>=mdhd.end)throw new Error('Invalid telemetry timescale.');
+  const version=v.getUint8(mdhd.start);if(version>1||mdhd.start+(version?32:20)>mdhd.end)throw new Error('Invalid telemetry timescale.');
   const scale=v.getUint32(mdhd.start+(version?20:12));if(!scale)throw new Error('Zero telemetry timescale.');
-  const edits=descend(v,trak,['edts','elst']);if(edits){const ver=v.getUint8(edits.start),r=rows(v,edits,ver?20:12);if(ver>1||r.length>1||r.some(o=>(ver?Number(v.getBigInt64(o+8)):v.getInt32(o+4))!==0))throw new Error('Telemetry edit offsets are unsupported.');}
+  const edits=descend(v,trak,['edts','elst']);if(edits){if(edits.start>=edits.end)throw new Error('Truncated telemetry edit list.');const ver=v.getUint8(edits.start);if(ver>1)throw new Error('Telemetry edit offsets are unsupported.');const r=rows(v,edits,ver?20:12);if(r.length>1||r.some(o=>(ver?Number(v.getBigInt64(o+8)):v.getInt32(o+4))!==0))throw new Error('Telemetry edit offsets are unsupported.');}
   const sz=need(v,stbl,['stsz']);if(sz.start+12>sz.end)throw new Error('Truncated telemetry sizes.');const fixed=v.getUint32(sz.start+4),count=v.getUint32(sz.start+8);
   if(!count||count>MAX_PACKETS||(!fixed&&sz.start+12+count*4>sz.end))throw new Error('Invalid telemetry sample count.');
   const samples=Array.from({length:count},(_,i)=>({size:fixed||v.getUint32(sz.start+12+4*i),offset:0,timestamp:0,duration:0}));
@@ -72,7 +73,9 @@ export async function createMaxStabilization(file,videoSamples,readSample=async 
   if(pending.has(index))return pending.get(index);
   // A dedicated shared-input consumer permits one active sample read. Same
   // packet calls deduplicate; different packets serialize without aliasing video.
-  while(pending.size){await Promise.race(pending.values());check(g);if(pending.has(index))return pending.get(index);if(cache.has(index))return cache.get(index);}
+  // A canceled or failed packet is reported to its own caller; it must not
+  // also fail a different packet that was only waiting for the read slot.
+  while(pending.size){try{await Promise.race(pending.values());}catch{}check(g);if(pending.has(index))return pending.get(index);if(cache.has(index))return cache.get(index);}
   const job=(async()=>{
    const readStart=performance.now(),bytes=await readTelemetry(()=>readSample(packets[index],index));check(g);const elapsed=performance.now()-readStart;stats.readMilliseconds+=elapsed;stats.maxReadMilliseconds=Math.max(stats.maxReadMilliseconds,elapsed);if(bytes.byteLength!==packets[index].size)throw new Error('Truncated GPMF packet.');
    const streams=parseGpmfOrientation(bytes),c=streams.filter(s=>s.key==='CORI'),i=streams.filter(s=>s.key==='IORI');
