@@ -10,6 +10,8 @@ npm start
 # Open http://localhost:8000
 ```
 
+`npm start` listens on this computer only. To share the checkout on your network on purpose, run `python3 -m http.server 8000 --bind 0.0.0.0` instead. Everyone on that network can then browse the whole folder, including `.git` and any ignored recordings in it. Native playback and VR still will not work from another device that way, because browsers require HTTPS or localhost for them.
+
 Before committing, run `npm test`, `git diff --check`, and `node --check` on changed JavaScript modules. Tests use synthetic data and mocked browser APIs; passing them does not establish real browser or headset compatibility. Record checks and limitations in [VERIFICATION.md](VERIFICATION.md). That file contains dated reports; older entries describe the implementation at that time.
 
 ## Code map

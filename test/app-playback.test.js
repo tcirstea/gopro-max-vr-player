@@ -236,3 +236,7 @@ test('a spatial failure is shown as a stereo fallback that only an explicit choi
  works=true;h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');assert.equal(h.el('audio-mode').value,'ambisonic');assert.equal(h.text('playback-state'),'Playing locally · Head-relative ambisonic headphones.');
  player.audioState=failed;player.notify();await h.context.selectClip(1,true);await settle();assert.deepEqual(h.players[1].modes,['ambisonic'],'the preference survives for the next clip');assert.equal(h.el('audio-mode').value,'ambisonic');
 });
+test('npm start serves the checkout to this computer only',()=>{
+ const {scripts}=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+ assert.match(scripts.start,/--bind 127\.0\.0\.1\b/,'the folder can hold recordings and .git, and http.server lists directories');
+});
