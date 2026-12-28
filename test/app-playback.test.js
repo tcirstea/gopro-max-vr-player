@@ -199,3 +199,40 @@ test('leaving during a load or cross-clip seek finishes it paused; a page that w
  const flat=setup();await flat.context.setPlaylist(clips);await flat.context.selectClip(1,true);flat.send('pagehide',{persisted:true});flat.send('pageshow',{persisted:true});flat.video.opened();await settle();
  assert.equal(flat.video.plays,0);assert.equal(flat.el('play').disabled,false);flat.send('pagehide',{persisted:false});assert.deepEqual(flat.revoked,['blob:1','blob:2']);
 });
+
+const spatial={available:true,modes:['stereo','ambisonic'],mode:'ambisonic'};
+test('native playback status and the audio note say when sound is muted, and follow Mute in both directions',async()=>{
+ const h=setup();assert.match(h.text('audio-mode-note'),/uncheck Muted to hear it/,'also before the first clip opens');
+ await h.context.setPlaylist(natives);const player=h.players[0];player.setMuted=function(){this.notify();};
+ h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');await h.context.togglePlayback();
+ assert.equal(h.text('playback-state'),'Playing locally · Head-relative ambisonic headphones (muted). Uncheck Muted to hear it.');assert.match(h.text('audio-mode-note'),/^Current clip: spatial headphones\. Sound is muted/);
+ h.el('muted').checked=false;h.el('muted').emit('change');
+ assert.equal(h.text('playback-state'),'Playing locally · Head-relative ambisonic headphones.');assert.equal(h.text('audio-mode-note'),'Current clip: spatial headphones.');
+ h.el('canvas').emit('xrpanelaction',{detail:{action:'mute'}});assert.match(h.text('playback-state'),/\(muted\)/);assert.match(h.text('audio-mode-note'),/Sound is muted/);
+});
+test('audio texts give the reason a type is unavailable, and stay neutral without one',async()=>{
+ const reason='The spatial track has <b>no</b> SA3D metadata.';
+ const h=setup({native:player=>{player.audioState=player.file===natives[0]?{available:true,modes:['stereo'],mode:'stereo',reason}:{available:false,modes:[],mode:'unavailable',reason:player.file===natives[1]?'AAC is not supported here':undefined};}});
+ h.el('muted').checked=false;h.el('muted').emit('change');h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');
+ await h.context.setPlaylist(natives);
+ assert.equal(h.text('audio-mode-note'),'Current clip: stereo audio. Preferred audio type is unavailable here; it is kept for the next compatible clip. Reason: The spatial track has <b>no</b> SA3D metadata.');
+ assert.match(h.text('status'),/using stereo\. Reason: The spatial track.*metadata\. Your preference is kept/);assert.equal(h.el('audio-mode').value,'ambisonic');assert.equal(h.players[0].modes.length,0);
+ h.el('audio-mode').value='stereo';h.el('audio-mode').emit('change');assert.equal(h.text('audio-mode-note'),'Current clip: stereo audio.','a missing spatial track is no news to someone who prefers stereo');
+ await h.context.selectClip(1,true);await settle();h.players[1].notify();
+ assert.equal(h.text('playback-state'),'Playing locally · Audio is unavailable for this clip. Reason: AAC is not supported here.');assert.match(h.text('audio-mode-note'),/^Audio is unavailable for this clip\. Reason: AAC is not supported here\. Your/);
+ await h.context.selectClip(2,true);await settle();h.players[2].notify();assert.equal(h.text('playback-state'),'Playing locally · Audio is unavailable for this clip.');
+});
+test('a spatial failure is shown as a stereo fallback that only an explicit choice retries',async()=>{
+ const failed={...spatial,mode:'stereo',fallback:true,reason:'Reading the spatial track failed'};let works=false;
+ const h=setup({native:player=>{player.audioState={...spatial,mode:'stereo'};player.setAudioMode=function(mode){this.modes.push(mode);this.audioState=mode==='ambisonic'&&!works&&this.file===natives[0]?failed:{...spatial,mode};this.notify();};}});
+ h.el('muted').checked=false;h.el('muted').emit('change');h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();const player=h.players[0];
+ for(let i=0;i<3;i++)player.notify();h.el('muted').emit('change');h.el('volume').value=.5;h.el('volume').emit('input');
+ assert.deepEqual(player.modes,['ambisonic'],'no state update or other preference may start a retry');
+ assert.equal(h.text('playback-state'),'Playing locally · stereo audio. Spatial headphones stopped, so this clip switched to stereo. Reason: Reading the spatial track failed.');
+ assert.match(h.text('audio-mode-note'),/^Current clip: stereo audio\. Spatial headphones stopped.*failed\. Choose Spatial headphones again to retry\.$/);
+ assert.equal(h.el('audio-mode').value,'stereo','choosing Spatial headphones must be a change, or the browser sends no event');
+ h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');assert.deepEqual(player.modes,['ambisonic','ambisonic']);assert.equal(h.el('audio-mode').value,'stereo');
+ works=true;h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');assert.equal(h.el('audio-mode').value,'ambisonic');assert.equal(h.text('playback-state'),'Playing locally · Head-relative ambisonic headphones.');
+ player.audioState=failed;player.notify();await h.context.selectClip(1,true);await settle();assert.deepEqual(h.players[1].modes,['ambisonic'],'the preference survives for the next clip');assert.equal(h.el('audio-mode').value,'ambisonic');
+});
