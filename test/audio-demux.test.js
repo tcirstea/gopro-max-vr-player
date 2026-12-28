@@ -5,12 +5,13 @@ const words=(...n)=>{const b=Buffer.alloc(4*n.length);n.forEach((x,i)=>b.writeUI
 const box=(type,...data)=>{const p=Buffer.concat(data),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const descriptor=(tag,bytes,padded=false)=>Buffer.concat([Buffer.from(padded?[tag,0x80,0x80,bytes.length]:[tag,bytes.length]),bytes]);
 const sa3d=({map=[0,1,2,3],order=1,version=0,normalization=0}={})=>box('SA3D',Buffer.from([version,0]),words(order),Buffer.from([0,normalization]),words(map.length,...map));
-function track({pcm=false,count=3,channels=pcm?4:2,rate=48000,offset=32,offsets=[offset],chunkRules=[[1,count,1]],sizes=null,fixed=pcm?16:5,timing=[[count,pcm?1:1024]],spatial=pcm?sa3d():null,endian=1,edit=null,ctts=null,asc=Buffer.from([0x11,0x90]),esds=null,soundVersion=pcm?1:0,co64=false}={}){
+function track({pcm=false,count=3,channels=pcm?4:2,rate=48000,offset=32,offsets=[offset],chunkRules=[[1,count,1]],sizes=null,fixed=pcm?16:5,timing=[[count,pcm?1:1024]],spatial=pcm?sa3d():null,endian=1,edit=null,ctts=null,asc=Buffer.from([0x11,0x90]),esds=null,soundVersion=pcm?1:0,co64=false,nested=false}={}){
  const h=Buffer.alloc(12);h.write('soun',8);const entry=Buffer.alloc(soundVersion?44:28);entry.writeUInt16BE(soundVersion,8);entry.writeUInt16BE(channels,16);entry.writeUInt32BE(rate*65536,24);
  const config=esds??box('esds',words(0),descriptor(3,Buffer.concat([Buffer.from([0,0,0]),descriptor(4,Buffer.concat([Buffer.from([0x40]),Buffer.alloc(12),descriptor(5,asc,true)]),true)]),true));
- const wave=box('wave',box('enda',Buffer.from([0,endian])));
+ // QuickTime wave boxes also hold a format atom and end with an empty terminator.
+ const wave=box('wave',...(nested?[box('frma',Buffer.from(pcm?'in32':'mp4a'))]:[]),...(pcm?[box('enda',Buffer.from([0,endian]))]:nested?[box('mp4a',words(0)),config]:[]),...(nested&&spatial?[spatial]:[]),...(nested?[words(8,0)]:[]));
  const chunkOffsets=co64?box('co64',words(0,offsets.length),...offsets.map(x=>{const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(x));return b;})):box('stco',words(0,offsets.length,...offsets));
- const table=box('stbl',box('stsd',words(0,1),box(pcm?'in32':'mp4a',entry,pcm?wave:config,...(spatial?[spatial]:[]))),box('stsz',words(0,sizes?0:fixed,count,...(sizes||[]))),box('stts',words(0,timing.length,...timing.flat())),box('stsc',words(0,chunkRules.length,...chunkRules.flat())),chunkOffsets,...(ctts?[box('ctts',words(0,ctts.length,...ctts.flat()))]:[]));
+ const table=box('stbl',box('stsd',words(0,1),box(pcm?'in32':'mp4a',entry,pcm||nested?wave:config,...(spatial&&!nested?[spatial]:[]))),box('stsz',words(0,sizes?0:fixed,count,...(sizes||[]))),box('stts',words(0,timing.length,...timing.flat())),box('stsc',words(0,chunkRules.length,...chunkRules.flat())),chunkOffsets,...(ctts?[box('ctts',words(0,ctts.length,...ctts.flat()))]:[]));
  let edits=[];if(edit){const b=Buffer.alloc(20);b.writeUInt32BE(1,4);b.writeUInt32BE(edit.duration??1000,8);b.writeInt32BE(edit.start??1024,12);b.writeInt16BE(edit.rate??1,16);edits=[box('edts',box('elst',b))];}
  return box('trak',...edits,box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,rate,count*(pcm?1:1024))),box('minf',table)));
 }
@@ -44,6 +45,12 @@ test('PCM chunks retain physical boundaries and preserve final short blocks',()=
 test('ambisonics require exact supported SA3D metadata, never only four channels',()=>{
  rejected({pcm:true,spatial:null},/no supported spatial/);rejected({pcm:true,spatial:sa3d({map:[0,2,3,1]})},/mapping/);rejected({pcm:true,spatial:sa3d({map:[0,1,1,3]})},/mapping/);rejected({pcm:true,spatial:sa3d({order:2})},/metadata/);rejected({pcm:true,spatial:sa3d({normalization:1})},/metadata/);rejected({pcm:true,spatial:sa3d({version:1})},/metadata/);
  assert.deepEqual(valid({pcm:true}).spatial,{order:1,ordering:'ACN',normalization:'SN3D',channelMap:[0,1,2,3]});
+});
+test('QuickTime wave boxes may hold the AAC configuration or SA3D, and never relax the metadata rules',()=>{
+ const t=valid({nested:true,soundVersion:1});assert.equal(t.mode,'stereo');assert.deepEqual([...t.config.description],[0x11,0x90]);assert.equal(t.samples.length,3);
+ assert.equal(valid({pcm:true,nested:true}).mode,'ambisonic');
+ rejected({pcm:true,nested:true,spatial:null},/no supported spatial/);rejected({pcm:true,nested:true,spatial:sa3d({map:[0,2,3,1]})},/mapping/);rejected({pcm:true,nested:true,endian:0},/little-endian/);
+ rejected({nested:true,soundVersion:1,asc:Buffer.from([0x29,0x90])},/matching AAC/);rejected({nested:true,soundVersion:1,esds:box('free')},/Missing AAC/);
 });
 test('PCM big-endian, inconsistent byte stride and non-unit sample timing are rejected',()=>{
  rejected({pcm:true,endian:0},/little-endian/);rejected({pcm:true,fixed:8},/PCM packet layout/);rejected({pcm:true,timing:[[3,1024]]},/PCM packet layout/);
