@@ -1,4 +1,4 @@
-import {createSpatialAudio} from './spatial-audio.js';
+import {createSpatialAudio,listenerOrientation} from './spatial-audio.js';
 const DECODE_AHEAD=1, MAX_PENDING=24, SCHEDULE_AHEAD=.15, START_DELAY=.02;
 // Browsers round a slice's end up, or to the nearest frame. A quarter frame early
 // yields exactly the intended frames either way; a rounding error late adds one.
@@ -27,9 +27,9 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  const flat=tracks.find(t=>t.mode==='stereo')||tracks.find(t=>t.mode==='mono'),hasSpatial=tracks.some(t=>t.mode==='ambisonic');
  // Why a kind of audio is missing from this clip, known before playback starts.
  const missing=flat&&hasSpatial?null:issues.join(' ')||(!tracks.length?'This clip has no audio track.':hasSpatial?null:'This clip has no spatial audio track.');
- let failures=[],fallback=false,selected=flat||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,rotation=null;
+ let failures=[],fallback=false,selected=flat||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,orientation=null;
  let anchor=null,scheduledEnd=0,resumeRequest=0,stalledSince=null,drainedEnd=0;const sources=new Set();
- const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,maxQueuedBuffers:0,maxPending:0};
+ const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,stallRecoveries:0,maxQueuedBuffers:0,maxPending:0};
  const state=()=>({available:!!selected&&!failed&&!closed,mode:selected?.mode||'unavailable',modes:tracks.map(t=>t.mode),muted,volume,contextState:context?.state||'not-started',failed,fallback,reason:failures.join(' ')||missing,spatialMetadata:selected?.spatial?{order:1,ordering:'ACN',normalization:'SN3D'}:null});
  function stop(){for(const s of sources){try{s.stop();}catch{}s.disconnect();}sources.clear();anchor=null;scheduledEnd=time;}
  function closeDecoder(){if(decoder&&decoder.state!=='closed')decoder.close();decoder=null;}
@@ -47,10 +47,14 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   else{failed=true;stop();closeDecoder();queue=[];inputs=[];}
   onChange();
  }
+ function startSpatial(){
+  spatial=createSpatialAudio(context,gain);
+  if(orientation)spatial.setListenerOrientation(orientation);
+ }
  function ensureContext(){
   if(context)return;
   context=new Context({latencyHint:'interactive',sampleRate:selected.sampleRate});gain=context.createGain();gain.gain.value=muted?0:volume;gain.connect(context.destination);
-  if(selected.mode==='ambisonic'){spatial=createSpatialAudio(context,gain);if(rotation)spatial.setViewRotation(rotation);}
+  if(selected.mode==='ambisonic')startSpatial();
  }
  function push(planes,start,sampleRate){
   if(!planes.length||!planes[0].length)return;
@@ -96,6 +100,7 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
    if(g!==generation||closed||failed)return;
    inputs=[];
    drainedEnd=selected.samples[index].timestamp/1e6;
+   stats.stallRecoveries++;
   }catch(error){if(g===generation)fail(error);}
   finally{if(g===generation)reading=false;}
   pump(g);
@@ -167,14 +172,20 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   // Both methods run in the render loop. A device error here must not
   // interrupt animation or leave the old spatial graph connected.
   schedule(at,videoEnd){try{scheduleBuffers(at,videoEnd);}catch(error){fail(error);}},
-  setViewRotation(value){try{spatial?.setViewRotation(value);rotation=value;}catch(error){fail(error);}},
+  setViewRotation(value){
+   if(closed||!hasSpatial||value==null)return;
+   // Keep the last valid axes even before Play or while using stereo.
+   // A bad tracking frame is transient. A failed Web Audio write needs fallback.
+   try{orientation=listenerOrientation(value);}catch{return;}
+   try{spatial?.setListenerOrientation(orientation);}catch(error){fail(error);}
+  },
   setMuted(value){muted=!!value;if(gain)gain.gain.setValueAtTime(muted?0:volume,context.currentTime);onChange();},
   setVolume(value){if(closed||!Number.isFinite(value))return;volume=Math.max(0,Math.min(1,value));if(gain)gain.gain.setValueAtTime(muted?0:volume,context.currentTime);onChange();},
   select(mode,at,playing=false){
    const next=tracks.find(t=>t.mode===mode);if(!next||closed)return false;
    stop();releaseTrack();selected=next;failed=fallback=false;failures=[];
    try{
-    if(context&&selected.mode==='ambisonic'){spatial=createSpatialAudio(context,gain);if(rotation)spatial.setViewRotation(rotation);}
+    if(context&&selected.mode==='ambisonic')startSpatial();
     seek(at);
    }catch(error){time=at;fail(error);}
    // A failed startup may have left the video playing silently. Retry from

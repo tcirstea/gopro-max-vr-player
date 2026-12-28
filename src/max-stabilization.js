@@ -40,13 +40,24 @@ export function telemetrySamples(v,fileSize){
  if(candidates.length>1)throw new Error('Multiple GPMF tracks are unsupported.');return candidates[0]||null;
 }
 function indexAt(samples,timestamp){let lo=0,hi=samples.length;while(lo<hi){const mid=(lo+hi)>>1;if(samples[mid].timestamp<=timestamp)lo=mid+1;else hi=mid;}return Math.max(0,lo-1);}
-// Diagnostics include the reason stabilization stopped. A file reader can quote
-// a private path in its error, so only keep messages from our own parser.
+// Keep only exact, fixed messages from readMovie and the shared input readers.
+// A browser error may append a private path even after a familiar prefix.
+const SAFE_READ_ERRORS=new Set([
+ 'Truncated MP4 box header.','Truncated extended MP4 box.','Invalid MP4 box size.',
+ 'Too many top-level MP4 boxes.','Truncated MP4 container.',
+ 'Metadata exceeds the safe 16 MiB inspection limit.',
+ 'No MP4 movie metadata found. Select an MP4 or GoPro .360 file.',
+ 'Truncated video sample read window.','Truncated video input chunk.',
+ 'Local video input is closed.','Invalid video track index.',
+ 'Sample points outside the local file or exceeds the safety limit.',
+ 'A video track already has a pending sample read.','Sample exceeds the chunk buffer safety limit.'
+]);
 async function readTelemetry(read){
  try{return await read();}
  catch(error){
   if(error?.name==='AbortError')throw new DOMException('Telemetry read canceled.','AbortError');
-  throw new Error('Could not read local telemetry.');
+  const message=error?.message;
+  throw new Error(SAFE_READ_ERRORS.has(message)?message:'Could not read local telemetry.');
  }
 }
 export async function createMaxStabilization(file,videoSamples,readSample=async sample=>new Uint8Array(await file.slice(sample.offset,sample.offset+sample.size).arrayBuffer()),metadata){

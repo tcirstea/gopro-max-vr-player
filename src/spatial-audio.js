@@ -81,13 +81,14 @@ export function createSpatialAudio(context,destination=context.destination){
   }
   const listener=context.listener;
   if(!coordinates(listener,'position',[0,0,0],context.currentTime))listener.setPosition(0,0,0);
-  function setViewRotation(rotation){
+  function setListenerOrientation({forward,up}){
    if(closed)return;
-   const {forward,up}=listenerOrientation(rotation),now=context.currentTime;
+   const now=context.currentTime;
    if(listener.forwardX?.setValueAtTime&&listener.upX?.setValueAtTime){coordinates(listener,'forward',forward,now);coordinates(listener,'up',up,now);}
    else listener.setOrientation(...forward,...up);
   }
+  function setViewRotation(rotation){if(!closed)setListenerOrientation(listenerOrientation(rotation));}
   setViewRotation(IDENTITY);
-  return {input,setViewRotation,close(){if(closed)return;closed=true;disconnect();}};
+  return {input,setViewRotation,setListenerOrientation,close(){if(closed)return;closed=true;disconnect();}};
  }catch(error){disconnect();throw error;}
 }

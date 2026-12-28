@@ -375,3 +375,9 @@ The review started at the merge of PR #1. The baseline passed 492 tests. After t
 Offline checks on original MAX clips exercised both input strategies. With simulated Web Audio scheduling, all four spatial channels matched the corresponding FFmpeg samples up to the common video endpoint. A separate run used real file reads, sample tables and stabilization with mocked video and AAC decoders. Both clips reached the end through repeated mode switches. An independent headphone model produced the expected left/right response to a simulated head turn with a known front source.
 
 This pass did not test real browser playback, GPU rendering, device latency or headphone localization in a headset. For a listening check, use headphones, uncheck **Muted** and choose **Experimental settings → Native audio type → Spatial headphones**. Turn left and right past a distinct front sound. The sound should shift toward the opposite ear while staying with its source in the picture. Repeat in **Stereo audio** to check that the sound stays fixed relative to your head.
+
+### Pose handling and diagnostics
+
+All 512 tests passed on Node 24.24.0 after the review updates. Synthetic tests exercised invalid rotations before Play, during spatial playback and while stereo was active. The listener held the last valid direction and followed the next valid pose. Simulated Web Audio write failures still triggered fallback.
+
+The diagnostics tests counted two completed AAC recoveries for two batches of lost packets. Normal end-of-track flushes and a recovery canceled by seeking counted zero. The saved JSON retained the count. Truncated MP4 headers, sample windows and chunks produced distinct stabilization reasons. Reader messages containing filenames remained private, including messages that began with a known error. These checks used mocked browser APIs.

@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parseGpmfOrientation} from '../src/gpmf.js';
+import {createMovieInput,SMALL_FILE_PRELOAD_BYTES} from '../src/native-demux.js';
 import {maxSamplingQuaternion,createMaxStabilization} from '../src/max-stabilization.js';
 import {normalizeQuaternion,multiplyQuaternion,conjugateQuaternion,quaternionMatrix,multiplyMatrix3,viewRotationMatrix} from '../src/quaternion.js';
 const near=(a,b,e=1e-6)=>{assert.equal(a.length,b.length);a.forEach((x,i)=>assert.ok(Math.abs(x-b[i])<e,`${i}: ${x} != ${b[i]}`));};
@@ -46,8 +47,22 @@ test('missing and malformed metadata fail open rather than break video',async()=
  const broken=await createMaxStabilization(fixture([packet([identity])],{offset:999999}),frames(2));assert.equal(await broken.prepare(0),null);assert.match(broken.getDiagnostics().reason,/outside/);
  const corrupt=await createMaxStabilization(fixture([Buffer.alloc(16)]),frames(2));assert.equal(await corrupt.prepare(0),null);assert.equal(corrupt.getDiagnostics().status,'unavailable');
 });
+test('stabilization diagnostics distinguish truncated metadata, sample windows and chunks',async()=>{
+ const broken=await createMaxStabilization(new Blob([Buffer.alloc(4)]),frames(2));
+ assert.equal(broken.getDiagnostics().reason,'Truncated MP4 box header.');broken.close();
+ for(const [size,reason] of [[64,'Truncated video sample read window.'],[SMALL_FILE_PRELOAD_BYTES+1,'Truncated video input chunk.']]){
+  const file={size,slice:()=>new Blob([Buffer.alloc(1)])};
+  const metadata={samples:[{offset:0,size:8,timestamp:0}]};
+  const input=createMovieInput(file,[metadata]);
+  const s=await createMaxStabilization(file,frames(2),sample=>input.read(sample,0,0),metadata);
+  try{
+   assert.equal(await s.prepare(0),null);
+   assert.equal(s.getDiagnostics().reason,reason);
+  }finally{s.close();input.close();}
+ }
+});
 test('stabilization diagnostics omit private paths from metadata and packet read errors',async()=>{
- for(const failure of [new DOMException('Cannot open /private/Trip.360','NotReadableError'),Error('Could not read Trip.360')]){
+ for(const failure of [new DOMException('Cannot open /private/Trip.360','NotReadableError'),Error('Could not read Trip.360'),Error('Truncated video input chunk. Trip.360')]){
   const fail=async()=>{throw failure;};
   const unreadable={size:100,slice:()=>({arrayBuffer:fail})};
   for(const file of [unreadable,fixture([packet([identity])])]){
