@@ -319,13 +319,45 @@ test('resumeContext resumes suspended context, notifies onChange, and swallows r
  a.close();let called=false;c.state='suspended';c.resume=()=>{called=true;return Promise.resolve();};
  a.resumeContext();assert.equal(called,false);
 }));
-test('near-horizon safety margin re-anchors when currentTime is within 4ms of scheduledEnd',async()=>harness(async({create,contexts})=>{
+test('a device-rate fallback schedules adjoining output frames while offsets stay in source frames',async()=>{
+ for(const [rate,outputRate] of [[48000,44100],[44100,48000]])await harness(async({create,contexts})=>{
+  const Base=globalThis.AudioContext;
+  globalThis.AudioContext=class extends Base{
+   constructor(options){if(options?.sampleRate)throw new RangeError('unsupported rate');super();this.sampleRate=outputRate;}
+  };
+  const a=await create(movie([packed({rate})],3)),seek=.03789;
+  a.seek(seek);await a.unlock();await settle();
+  const c=contexts[0];c.advance(173*128/outputRate);
+  const first=Math.round(seek*rate),base=Math.round((c.currentTime+.02)*rate)-first;
+  for(let i=0;i<90;i++){
+   a.schedule(a.clock(),3);await settle();c.advance(c.currentTime+4*128/outputRate);
+  }
+  assert.ok(c.sources.length>90);near(c.sources[0].offset,first/rate);
+  let next=Math.round((base+first)*outputRate/rate);
+  for(const s of c.sources){
+   const media=c.buffers.indexOf(s.buffer)*4096+Math.round(s.offset*rate);
+   near(s.when*outputRate,next);
+   assert.equal(next,Math.round((base+media)*outputRate/rate));
+   assert.ok(s.duration>0);
+   const end=(s.when+s.duration)*outputRate;
+   next=Math.round(end);assert.equal(Math.ceil(end),next);
+  }
+  assert.equal(next,Math.round((base+Math.round(a.getDiagnostics().scheduledEnd*rate))*outputRate/rate));
+ });
+});
+test('a tiny media slice rounding to zero device frames schedules no invalid source',async()=>harness(async({create,contexts})=>{
+ const a=await create();await a.unlock();await settle();const c=contexts[0];c.sampleRate=24000;
+ a.schedule(0,1/48000);a.schedule(0,2/48000);a.schedule(0,3/48000);
+ assert.equal(c.sources.length,2);assert.ok(c.sources.every(s=>s.duration>0));
+ near(c.sources[1].offset,2/48000);near(c.sources[1].when,c.sources[0].when+1/24000);
+ assert.equal(a.available,true);
+}));
+test('extending playback with 3 ms still scheduled preserves the active source and clock',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];
- a.schedule(0,.08);assert.equal(a.getDiagnostics().underruns,0);
- // Anchor is media=0 at context=0.02, scheduledEnd=0.08 -> horizon ends at context=0.10.
- // At context=0.097 (3ms left), scheduling more audio (limit > scheduledEnd) must re-anchor.
+ a.schedule(0,.08);const count=c.sources.length;
  c.advance(.097);a.schedule(a.clock(),.2);
- assert.equal(a.getDiagnostics().underruns,1);assert.ok(c.sources.at(-1).when>=.116);
+ assert.equal(a.getDiagnostics().underruns,0);assert.ok(!c.sources[count-1].stopped);
+ near(c.sources[count].when,.1);c.advance(.105);near(a.clock(),.085);
 }));
 test('stereo selection falls back to mono track when no stereo track exists',async()=>harness(async({create})=>{
  const mono={...track({kind:'aac',mode:'mono'}),channels:1,config:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:1}};

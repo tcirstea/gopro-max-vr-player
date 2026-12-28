@@ -13,7 +13,10 @@ export function readGoProInfo(view, box) {
     while (at < end) {
       // GoPro reserves zero-filled space after the static records. Accept only
       // an entirely zero tail, never skip arbitrary malformed bytes.
-      if (view.getUint8(at) === 0 && new Uint8Array(view.buffer, view.byteOffset + at, end - at).every(byte => byte === 0)) return;
+      if (view.getUint8(at) === 0) {
+        if (new Uint8Array(view.buffer, view.byteOffset + at, end - at).every(byte => byte === 0)) return;
+        throw new Error('Invalid GPMF length');
+      }
       if (++records > MAX_RECORDS || at + 8 > end) throw new Error('Invalid GPMF header');
       const key = ascii(at, 4), type = view.getUint8(at + 4), size = view.getUint8(at + 5), count = view.getUint16(at + 6);
       const data = at + 8, length = size * count, next = data + Math.ceil(length / 4) * 4;

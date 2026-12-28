@@ -167,6 +167,8 @@ test('a canceled packet read does not fail a different packet waiting for the re
 
 test('GPMF allows empty KLV records and ignores unsupported SCAL/TSMP/STMP in unrelated sensor streams',()=>{
  const emptyKlv=klv('EMPT','L',0,0,Buffer.alloc(0));
+ // A named empty record is valid. An all-zero header starts trailing padding.
+ assert.throws(()=>parseGpmfOrientation(Buffer.concat([packet([identity]),Buffer.alloc(8),emptyKlv])),/length/);
  const weirdGps=nested('STRM',klv('SCAL','?',1,4,Buffer.from('junk')),klv('TSMP','c',1,2,Buffer.from('no')),klv('STMP','J',8,1,Buffer.from([0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff])),klv('GPS5','l',20,0,Buffer.alloc(0)));
  const hugeStmp=Buffer.from([0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]);
  const raw=Buffer.alloc(8);raw.writeInt16BE(32767,0);

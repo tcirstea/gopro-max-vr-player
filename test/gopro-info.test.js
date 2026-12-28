@@ -32,6 +32,7 @@ test('zero-filled reserved static payload tail is accepted but malformed nonzero
   const raw=device(text('MINF','Synthetic Camera'),text('FMWR','TEST.01'));
   assert.deepEqual(parse(Buffer.concat([raw,Buffer.alloc(24500)])),{cameraModel:'Synthetic Camera',cameraFirmware:'TEST.01'});
   assert.deepEqual(parse(Buffer.concat([raw,Buffer.from([0,0,0,1])])),{cameraModel:null,cameraFirmware:null});
+  assert.deepEqual(parse(device(Buffer.alloc(8),text('MINF','After padding'))),{cameraModel:null,cameraFirmware:null});
   assert.equal(parse(Buffer.concat(Array.from({length:10001},()=>text('JUNK','x')))).cameraModel,null);
 });
 test('empty KLV records (size 0, count 0) are skipped without rejecting valid camera fields', () => {

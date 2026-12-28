@@ -28,7 +28,7 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  // Why a kind of audio is missing from this clip, known before playback starts.
  const missing=flat&&hasSpatial?null:issues.join(' ')||(!tracks.length?'This clip has no audio track.':hasSpatial?null:'This clip has no spatial audio track.');
  let failures=[],fallback=false,selected=flat||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,orientation=null;
- let anchor=null,scheduledEnd=0,resumeRequest=0,stalledSince=null,drainedEnd=0;const sources=new Set();
+ let anchor=null,scheduledEnd=0,cancelResume=null,stalledSince=null,drainedEnd=0;const sources=new Set();
  const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,stallRecoveries:0,maxQueuedBuffers:0,maxPending:0};
  const state=()=>({available:!!selected&&!failed&&!closed,mode:selected?.mode||'unavailable',modes:tracks.map(t=>t.mode),muted,volume,contextState:context?.state||'not-started',failed,fallback,reason:failures.join(' ')||missing,spatialMetadata:selected?.spatial?{order:1,ordering:'ACN',normalization:'SN3D'}:null});
  function stop(){for(const s of sources){try{s.stop();}catch{}s.disconnect();}sources.clear();anchor=null;scheduledEnd=time;}
@@ -58,7 +58,10 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  }
  function closeContext(){
   if(!context)return;
-  const old=context;context=null;resumeRequest++;
+  const old=context;context=null;
+  // Closing a device need not settle a blocked resume(). Wake the pending
+  // Play so it can follow a replacement or notice that playback was canceled.
+  cancelResume?.();cancelResume=null;
   old.removeEventListener?.('statechange',onStateChange);
   gain?.disconnect();gain=null;
   old.close?.().catch(()=>{});
@@ -153,17 +156,24 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   // If a throttled/background tab drained the scheduled horizon, re-anchor at
   // its exact end rather than racing to wall time or replaying past audio.
   const rate=selected.sampleRate,frame=seconds=>Math.round(seconds*rate);
-  if(!anchor||context.currentTime>anchor.context+(scheduledEnd-anchor.media)+.0001||(scheduledEnd<limit-.000001&&context.currentTime+.004>anchor.context+(scheduledEnd-anchor.media))){if(anchor)stats.underruns++;stop();anchor={media:time,context:frame(context.currentTime+START_DELAY)/rate};scheduledEnd=time;}
+  if(!anchor||context.currentTime>anchor.context+(scheduledEnd-anchor.media)+.0001){if(anchor)stats.underruns++;stop();anchor={media:time,context:frame(context.currentTime+START_DELAY)/rate};scheduledEnd=time;}
   // Cut slices on whole frames, never on seconds: packet times are rounded to
   // microseconds, and a slice edge off the frame grid makes the browser repeat
   // or drop one sample there, which is an audible click at every edge.
   const base=frame(anchor.context)-frame(anchor.media),last=Math.min(frame(limit),frame(selected.duration));
+  // A fallback device may run at a different rate. Round absolute boundaries
+  // on its output grid so adjacent slices share an edge without accumulating
+  // rounding error. Buffer offsets still use the source sample rate.
+  const outputRate=context.sampleRate||rate;
+  const outputFrame=i=>outputRate===rate?base+i:Math.round((base+i)*outputRate/rate);
   let next=frame(scheduledEnd);
   for(const item of queue){
    const first=frame(item.start),from=Math.max(next,first),to=Math.min(last,first+item.buffer.length);if(to<=from)continue;
+   const start=outputFrame(from),end=outputFrame(to);next=to;
+   if(end<=start)continue;
    const source=context.createBufferSource();source.buffer=item.buffer;source.connect(spatial?.input||gain);sources.add(source);
    source.onended=()=>{source.disconnect();sources.delete(source);};
-   source.start((base+from)/rate,(from-first)/rate,(to-from-EARLY_STOP)/rate);stats.scheduledBuffers++;next=to;
+   source.start(start/outputRate,(from-first)/rate,(end-start-EARLY_STOP)/outputRate);stats.scheduledBuffers++;
    if(next>=last)break;
   }
   // Everything before limit is now scheduled or known silence (readyEnd). Use
@@ -181,30 +191,37 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   }
   // A seek replaces the decoder, but the device request still applies.
   // Only a newer resume() supersedes it.
-  const ctx=context,request=++resumeRequest;
-  let timer=null;
+  const ctx=context;
+  cancelResume?.();
+  let timer=null,cancel;
+  const canceled=new Promise(resolve=>{cancel=resolve;});
+  cancelResume=cancel;
   try{
-   const pending=Promise.resolve(ctx.resume());
-   pending.catch(()=>{});
+   const pending=[ctx.resume(),canceled];
    if(timeoutMs>0&&ctx.state!=='running'){
-    await Promise.race([pending,new Promise((resolve,reject)=>{
+    pending.push(new Promise((resolve,reject)=>{
      timer=setTimeout(()=>{
       if(ctx.state==='running')resolve();
       else reject(new Error('Audio device did not resume.'));
      },timeoutMs);
      timer.unref?.();
-    })]);
-   }else await pending;
+    }));
+   }
+   await Promise.race(pending);
   }catch(error){
-   if(closed||request!==resumeRequest||ctx!==context)return;
+   if(closed||cancel!==cancelResume||ctx!==context)return;
    if(!recovering)throw new Error(`Audio could not start: ${error.message}`);
    if(ctx.state!=='running')fail(error,false);
    return;
-  }finally{if(timer!==null)clearTimeout(timer);}
-  if(!closed&&request===resumeRequest&&ctx===context)onChange();
+  }finally{
+   if(timer!==null)clearTimeout(timer);
+   if(cancelResume===cancel)cancelResume=null;
+  }
+  if(!closed&&ctx===context&&!cancelResume)onChange();
  }
  return {
   get available(){return !!selected&&!failed&&!closed;},get state(){return state();},get ready(){return !!context&&context.state==='running';},
+  get hasContext(){return !!context;},
   unlock,seek,readyEnd,clock,pause,
   resumeContext(){
    if(closed||failed||!context||context.state==='running'||!context.resume)return;
@@ -225,8 +242,9 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   setVolume(value){if(closed||!Number.isFinite(value))return;volume=Math.max(0,Math.min(1,value));applyGain();onChange();},
   select(mode,at,playing=false){
    const next=tracks.find(t=>t.mode===mode)||(mode==='stereo'?flat:null);if(!next||closed)return false;
+   const rateChanged=selected.sampleRate!==next.sampleRate;
    stop();releaseTrack();selected=next;failed=fallback=false;failures=[];
-   if(context&&Number.isFinite(context.sampleRate)&&context.sampleRate!==next.sampleRate)closeContext();
+   if(rateChanged&&context&&Number.isFinite(context.sampleRate)&&context.sampleRate!==next.sampleRate)closeContext();
    try{
     if(context&&selected.mode==='ambisonic')startSpatial();
     seek(at);

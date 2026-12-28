@@ -190,6 +190,7 @@ $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
 $('next').addEventListener('click',()=>selectClip(playlistIndex+1));
 $('playlist-select').addEventListener('change',event=>selectClip(Number(event.target.value),true));
 for(const type of ['pointerdown','keydown'])$('canvas').addEventListener(type,revealControls);
+$('canvas').addEventListener('click',resumeNativeAudio);
 syncPlaylist();
 const status=message=>$('status').textContent=message;
 let viewHelpFlat=null;
@@ -230,12 +231,13 @@ $('canvas').addEventListener('xrpanelaction',event=>{
  else if(action==='playlist-sort')sortPlaylist(value);
  else if(action==='playlist-direction')sortPlaylist(playlistSort,!playlistDescending);
  else if(action==='play')togglePlayback();
- else if(action==='mute'&&!$('muted').disabled){preferences.muted=!preferences.muted;syncAudioPreferences();}
+ else if(action==='mute'&&!$('muted').disabled){preferences.muted=!preferences.muted;syncAudioPreferences();resumeNativeAudio();}
  else if(action==='previous')selectClip(playlistIndex-1);
  else if(action==='next')selectClip(playlistIndex+1);
  else if(action==='seek'&&!$('seek').disabled&&Number.isFinite(value)){
   const duration=nativePlayer?nativePlayer.duration:video.duration;
   if(!Number.isFinite(duration)||duration<=0)return;
+  resumeNativeAudio();
   const target=Math.max(0,Math.min(1,value))*duration;
   try{cancelRelativeSeek(true);applySeek(target);}
   catch(error){status(`Seeking failed: ${error.message}`);}
@@ -256,7 +258,7 @@ async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null
   const preparedMovie=prepared?.movie;prepared=null;
   const player=await createNativePlayer(file,{autoTick:false,preparedMovie,initialTime:initialTime??0,
    onFrames(a,b,options){if(current!==generation)return;renderer.setMaxSources(a,b,options);$('source').textContent='LOCAL MAX · EXPERIMENTAL EAC';$('view-title').textContent='Your point of view';syncViewHelp();},
-   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?(state.audio?.available&&(state.audio.contextState==='suspended'||state.audio.contextState==='interrupted')?'Audio device suspended… Press Play or interact to resume.':'Buffering paired video frames… Playback time is held until frames are ready.'):state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
+   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?(state.audio?.available&&(state.audio.contextState==='suspended'||state.audio.contextState==='interrupted')?'Audio device suspended… Click the video to resume, or pause and press Play again.':'Buffering paired video frames… Playback time is held until frames are ready.'):state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
    onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
   });
   if(current!==generation){player.close();return;}nativePlayer=player;seekDurations.set(file,player.duration);$('diagnostics-panel').hidden=false;$('play').disabled=false;$('seek').disabled=false;applyNativePreferences(player);$('muted').disabled=!player.audioState?.available;syncAudioMode(player.audioState);
@@ -317,7 +319,14 @@ video.addEventListener('durationchange',()=>{
  if(!objectURL||!browserReady||$('play').disabled)return;
  const learned=$('seek').disabled&&Number.isFinite(video.duration);syncBrowserDuration();if(learned)browserStatus();
 });
-video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;problem('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
+video.addEventListener('error',()=>{
+ if(!objectURL||!video.error)return;
+ completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();
+ // Retire the failed load so late readiness cannot revive it or block other clips' previews.
+ playRequest++;pendingPlayback=0;clearMedia({preserveFrame:true});$('play').disabled=true;
+ problem('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');
+ schedulePreviews();
+});
 async function togglePlayback(){
  if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}
  if($('play').disabled)return;
@@ -333,6 +342,7 @@ installKeyboardControls({target:window,document,togglePlayback,seek:seekRelative
 });
 function seekRelative(seconds){
  if(!canSeekRelative()||!Number.isFinite(seconds)||seconds===0)return;
+ resumeNativeAudio();
  if(relativeSeek){relativeSeek.delta+=seconds;relativeSeek.revision++;if(pendingFile&&$('seek').disabled)relativeSeek.wake?.();return relativeSeek.promise;}
  try{
   const duration=nativePlayer?nativePlayer.duration:video.duration,time=currentPlaybackTime();

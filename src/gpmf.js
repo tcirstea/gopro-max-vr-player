@@ -18,7 +18,10 @@ export function parseGpmfOrientation(bytes){
    // GoPro reserves zero-filled space after records (see gopro-info.js).
    // Accept only an entirely zero tail, never skip arbitrary malformed bytes;
    // otherwise one padded packet disables stabilization for the whole clip.
-   if(v.getUint8(offset)===0&&new Uint8Array(v.buffer,v.byteOffset+offset,end-offset).every(byte=>byte===0))return out;
+   if(v.getUint8(offset)===0){
+    if(new Uint8Array(v.buffer,v.byteOffset+offset,end-offset).every(byte=>byte===0))return out;
+    throw new Error('Invalid GPMF record length.');
+   }
    if(++records>MAX_RECORDS||offset+8>end)throw new Error('Truncated or oversized GPMF structure.');
    const key=ascii(offset,4),type=ascii(offset+4,1),size=v.getUint8(offset+5),count=v.getUint16(offset+6),length=size*count,data=offset+8,next=data+Math.ceil(length/4)*4;
    if((!size&&count>0)||next>end)throw new Error('Invalid GPMF record length.');

@@ -88,7 +88,12 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
     next=[a.shift(),b.shift()];
    }
    // At most one GPU upload per animation frame, even after an interrupted tab.
-   if(next){let uploaded=false;try{const start=performance.now();onFrames(next[0].frame,next[1].frame,{stabilization:next[0].stabilization||null});const cost=performance.now()-start;if(closed||failed||g!==generation){next.forEach(f=>f.frame.close());}else{stats.uploadMilliseconds+=cost;stats.maxUploadMilliseconds=Math.max(stats.maxUploadMilliseconds,cost);shown.forEach(f=>f.frame.close());shown=next;shownEnd=Math.min(...next.map(end),movie.duration);currentTime=next[0].frame.timestamp/1e6;stats.presentedPairs++;uploaded=true;}}catch(error){next.forEach(f=>f.frame.close());fail(error);}if(uploaded&&!closed&&!failed)notify();}
+   if(next){let uploaded=false;try{const start=performance.now();onFrames(next[0].frame,next[1].frame,{stabilization:next[0].stabilization||null});const cost=performance.now()-start;if(closed||failed||g!==generation){next.forEach(f=>f.frame.close());}else{stats.uploadMilliseconds+=cost;stats.maxUploadMilliseconds=Math.max(stats.maxUploadMilliseconds,cost);shown.forEach(f=>f.frame.close());shown=next;shownEnd=Math.min(...next.map(end),movie.duration);
+    // A paused preview may be ahead of the seek target and the decoded audio.
+    // Keep the seek clock so resuming can start with the buffered samples.
+    const frameTime=next[0].frame.timestamp/1e6;
+    currentTime=playing?frameTime:Math.min(desired,frameTime);
+    stats.presentedPairs++;uploaded=true;}}catch(error){next.forEach(f=>f.frame.close());fail(error);}if(uploaded&&!closed&&!failed)notify();}
    if(!closed&&!failed&&g===generation){
     mediaClock=desired;
     if(playing){
@@ -112,7 +117,18 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   const request=++playRequest;
   // A failed track leaves video playable without sound. A refused device
   // resume still requires a user gesture, so report it to the caller.
-  return audio.unlock(false,options).catch(error=>{if(request===playRequest&&audio.available)throw error;}).then(()=>{if(request===playRequest&&!closed&&!failed)begin();});
+  // Selecting a different sample rate can retire the device while Play is
+  // waiting. Follow the current device without extending the autoplay deadline.
+  const deadline=options?.timeoutMs>0?performance.now()+options.timeoutMs:null;
+  return (async()=>{
+   do{
+    const timeoutMs=deadline===null?0:Math.max(1,deadline-performance.now());
+    try{await audio.unlock(false,{timeoutMs});}
+    catch(error){if(request===playRequest&&audio.available&&audio.hasContext)throw error;}
+    if(request!==playRequest||closed||failed)return;
+   }while(audio.available&&!audio.hasContext);
+   begin();
+  })();
  },pause(){if(closed||failed)return;playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,
  setMuted(value){if(closed||failed)return;audio.setMuted(value);},setVolume(value){if(closed||failed)return;audio.setVolume(value);},setViewRotation(value){if(closed||failed)return;audio.setViewRotation(value);},
  resumeAudio(){if(!closed&&!failed&&playing)return audio.resumeContext?.();},

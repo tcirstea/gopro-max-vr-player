@@ -128,6 +128,17 @@ test('a late duration cannot revive the controls of a clip that failed or is sti
  h.video.duration=21;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/could not decode/);
 });
 
+test('a browser load error releases the rest of the playlist for previews and ignores late readiness',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);await settle();
+ assert.equal(h.previews.length,0,'loading the first clip blocks previews');
+ h.video.fail();await settle();
+ assert.deepEqual(h.previews.map(item=>item.file),clips);
+ assert.equal(h.revoked.length,1);
+ h.video.opened();await settle();
+ assert.equal(h.el('play').disabled,true);assert.match(h.text('status'),/could not decode/);
+ assert.equal(h.el('next').disabled,false);
+});
+
 /** Pick a clip as the playlist windows do, which hides the controls. */
 const pick=(h,index)=>h.context.selectPlaylistItem(h.context.playlistState().items[index].id);
 const hidden=h=>h.el('viewer').classList.contains('controls-hidden');
@@ -347,7 +358,7 @@ test('suspended/interrupted AudioContext shows resume message and user controls 
  const player=h.players[0];
  for(const contextState of ['suspended','interrupted']){
   player.notify({playing:true,buffering:true,audio:{available:true,modes:['stereo'],mode:'stereo',contextState}});
-  assert.equal(h.text('playback-state'),'Audio device suspended… Press Play or interact to resume.');
+  assert.equal(h.text('playback-state'),'Audio device suspended… Click the video to resume, or pause and press Play again.');
  }
  player.notify({playing:true,buffering:true,audio:{available:true,modes:['stereo'],mode:'stereo',contextState:'running'}});
  assert.match(h.text('playback-state'),/^Buffering paired video frames/);
@@ -356,6 +367,20 @@ test('suspended/interrupted AudioContext shows resume message and user controls 
  h.el('seek').value=250;h.el('seek').emit('input');
  h.el('audio-mode').value='stereo';h.el('audio-mode').emit('change');
  assert.equal(resumes,4);
+});
+test('canvas clicks and XR mute and seek can resume suspended native audio without pausing',async()=>{
+ let resumes=0;
+ const h=setup({native:player=>{player.resumeAudio=()=>{resumes++;};}});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ const player=h.players[0];
+ player.audioState.contextState='suspended';player.notify({buffering:true});
+ assert.equal(h.text('play'),'Pause');
+ h.el('canvas').emit('click');assert.equal(resumes,1);
+ h.el('canvas').emit('xrpanelaction',{detail:{action:'mute'}});assert.equal(resumes,2);
+ h.el('canvas').emit('xrpanelaction',{detail:{action:'seek',value:.25}});assert.equal(resumes,3);
+ h.el('canvas').emit('xrseek',{detail:5});assert.equal(resumes,4);
+ assert.equal(player.playing,true);
+ assert.deepEqual(player.seeks,[5,10]);
 });
 test('mono track satisfies stereo preference and allows switching back from ambisonic',async()=>{
  const h=setup({native:player=>{

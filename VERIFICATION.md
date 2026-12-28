@@ -414,3 +414,14 @@ Four-way code review covering experimental 3D-mapped spatial audio, native playb
 - **App, playlist, preload and spatial lab.** Stopped marking clips `"No supported preview"` when thumbnail generation is disabled; hardened relative-seek error recovery and `preloadResumeAfter` reset; avoided spurious re-sorts in `enrichPlaylist`; avoided clearing completed preloads on browser final-frame `readyState === 2`; preserved desktop Exit VR/controls during VR playlist selection; guarded `finishBrowserLoad()` against `video.seeking`, `playlistBrowser.close()` focus restore, `browserThumbnail()` `canplay`/instant capture, `consider()` file identity, `pendingBlob` leak, crosshair centering and disabled file button style; hardened spatial-lab context loss, mirror/eye sync, XR `advancing` state, and service-worker `only-if-cached` passthrough.
 
 Not verified in this pass: real browser Web Audio/HEVC/WebGL playback, physical headset sessions, headphone localization with camera originals (Google Drive was not connected in this environment; all fixtures are synthetic), and `src/spatial/decoder.c` (bounds-check findings left for the next WASM rebuild so `decoder.c` stays matched to the committed LGPL binaries).
+
+### Independent review of PR #5 (2026-12-28)
+
+After the review fixes, all 596 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --check` passed.
+
+- A pending Play followed a switch to a different sample rate even when the old device never finished resuming. Pause canceled the request and automatic playback kept its timeout. A paused seek could preview a later frame without skipping the audio or stalling the clock.
+- The 4 ms restart margin above interrupted audio that was still playing. The scheduler now extends it until the scheduled interval actually runs out. Simulations at 44.1 and 48 kHz checked adjacent output frames across rate changes and fallback to stereo. Buffer offsets remain in source frames.
+- Original MAX clips exercised both input strategies. With real file reads and simulated Web Audio, all four spatial channels matched FFmpeg through the common endpoint. Repeated mode switches and injected transient read failures reached the end with mocked video and AAC decoders. An independent headphone model put a known front source on the expected side after opposite head turns.
+- Additional tests covered a failed video blocking later playlist previews, recovery of suspended audio through desktop and VR controls, and malformed zero padding in static and timed metadata.
+
+The scheduling and direction tests do not measure device latency, audible clicks, or localization in a real headset. Browser and headset listening checks remain open.
