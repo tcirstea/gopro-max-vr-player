@@ -164,3 +164,42 @@ test('a canceled packet read does not fail a different packet waiting for the re
  assert.equal(canceled,null);near(waiting,axis(0,.2),.0001);
  assert.equal(s.getDiagnostics().enabled,true);s.close();
 });
+
+test('GPMF allows empty KLV records and ignores unsupported SCAL/TSMP/STMP in unrelated sensor streams',()=>{
+ const emptyKlv=klv('EMPT','L',0,0,Buffer.alloc(0));
+ // A named empty record is valid. An all-zero header starts trailing padding.
+ assert.throws(()=>parseGpmfOrientation(Buffer.concat([packet([identity]),Buffer.alloc(8),emptyKlv])),/length/);
+ const weirdGps=nested('STRM',klv('SCAL','?',1,4,Buffer.from('junk')),klv('TSMP','c',1,2,Buffer.from('no')),klv('STMP','J',8,1,Buffer.from([0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff])),klv('GPS5','l',20,0,Buffer.alloc(0)));
+ const hugeStmp=Buffer.from([0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]);
+ const raw=Buffer.alloc(8);raw.writeInt16BE(32767,0);
+ const orient=key=>nested('STRM',klv('STMP','J',8,1,hugeStmp),klv('TSMP','L',4,1,words(1)),klv('SCAL','s',2,1,Buffer.from([127,255])),klv(key,'s',8,1,raw));
+ const pkt=nested('DEVC',emptyKlv,weirdGps,orient('CORI'),orient('IORI'));
+ const streams=parseGpmfOrientation(pkt);
+ assert.deepEqual(streams.map(s=>[s.key,s.total,s.values.length]),[['CORI',1,1],['IORI',1,1]]);
+ // size===0 with count>0 is still rejected; empty CORI is still rejected
+ assert.throws(()=>parseGpmfOrientation(nested('DEVC',klv('BADK','L',0,2,Buffer.alloc(0)))),/length/);
+ assert.throws(()=>parseGpmfOrientation(nested('DEVC',nested('STRM',klv('TSMP','L',4,1,words(1)),klv('SCAL','s',2,1,Buffer.from([127,255])),klv('CORI','s',0,0,Buffer.alloc(0))))),/type/);
+});
+
+test('telemetry sample table rejects non-unit elst rate, unsafe stts timestamps, and invalid ctts',async()=>{
+ const pkt=packet([identity]);
+ function custom({elst,count=2,stts=box('stts',words(0,1,count,1000)),ctts,scale=1000}={}){
+  const stbl=box('stbl',box('stsd',words(0,1),box('gpmd',Buffer.alloc(8))),box('stsz',words(0,0,count,...Array(count).fill(pkt.length))),stts,box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,8)),...(ctts?[ctts]:[]));
+  return new File([box('mdat',Buffer.concat(Array(count).fill(pkt))),box('moov',box('trak',...(elst?[box('edts',elst)]:[]),box('mdia',box('mdhd',words(0,0,0,scale,2000)),box('minf',stbl))))],'synthetic.360');
+ }
+ const elstV0=(dur,media,rateInt,rateFrac)=>{const b=Buffer.alloc(20);b.writeUInt32BE(1,4);b.writeUInt32BE(dur,8);b.writeInt32BE(media,12);b.writeInt16BE(rateInt,16);b.writeInt16BE(rateFrac,18);return box('elst',b);};
+ for(const [name,file,reason] of [
+  ['elst non-unit rate integer',custom({elst:elstV0(2000,0,2,0)}),/edit/],
+  ['elst nonzero rate fraction',custom({elst:elstV0(2000,0,1,1)}),/edit/],
+  ['stts unsafe microsecond timestamp',custom({count:3,scale:1,stts:box('stts',words(0,1,3,0xffffffff))}),/timing/],
+  ['ctts version > 1',custom({ctts:box('ctts',words(0x02000000,1,2,0))}),/composition/],
+  ['ctts zero count entry',custom({ctts:box('ctts',words(0,2,0,0,2,0))}),/composition/],
+  ['ctts mismatched sample count',custom({ctts:box('ctts',words(0,1,1,0))}),/composition/]
+ ]){
+  const s=await createMaxStabilization(file,frames(2));
+  assert.equal(await s.prepare(0),null,name);
+  assert.equal(s.getDiagnostics().status,'unavailable',name);
+  assert.match(s.getDiagnostics().reason,reason,name);
+  s.close();
+ }
+});

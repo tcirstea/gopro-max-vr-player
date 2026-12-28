@@ -69,7 +69,12 @@ export function playlistTarget(hit,layout){
 }
 export function createPanelTimer(){
  let elapsed=0,last=null;
- return {reset(){elapsed=0;last=null;},update(time,playing,interacting=false){const dt=last===null?0:Math.max(0,Math.min(250,time-last));last=time;if(interacting)elapsed=0;else if(playing)elapsed+=dt;return elapsed>=2000;}};
+ return {reset(){elapsed=0;last=null;},update(time,advancing,restart=false){
+  const dt=last===null?0:Math.max(0,Math.min(250,time-last));last=time;
+  // Buffering freezes the countdown. A pause or interaction starts it over.
+  if(restart)elapsed=0;else if(advancing)elapsed+=dt;
+  return elapsed>=2000;
+ }};
 }
 export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
  let browsing=false,viewMode='list',page=0,lastLayout='';
@@ -142,8 +147,9 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
 
  function paint(state){
  if(browsing)layout(state);
- const progress=preview??(state.duration>0?clamp(state.currentTime/state.duration):0);
- const key=JSON.stringify([browsing,viewMode,page,state.playlist?.version,state.playlist?.doubleHeightRows,state.playlist?.sort,state.playlist?.descending,state.playlist?.selectedId,state.playlist?.items?.map(item=>[item.id,item.name,!!item.thumbnail]),state.playing,state.canPlay,state.canSeek,state.canPrevious,state.canNext,state.canMute,state.muted,browsing?0:Math.floor(state.currentTime||0),browsing?0:Math.floor(state.duration||0),browsing?0:progress,hover]);
+ const known=Number.isFinite(state.duration);
+ const progress=preview??(known&&state.duration>0&&Number.isFinite(state.currentTime)?clamp(state.currentTime/state.duration):0);
+ const key=JSON.stringify([browsing,viewMode,page,state.playlist?.version,state.playlist?.doubleHeightRows,state.playlist?.sort,state.playlist?.descending,state.playlist?.selectedId,state.playlist?.items?.map(item=>[item.id,item.name,!!item.thumbnail]),state.playing,state.canPlay,state.canSeek,state.canPrevious,state.canNext,state.canMute,state.muted,browsing?0:Number.isFinite(state.currentTime)?Math.floor(state.currentTime):0,browsing?0:known?Math.floor(state.duration):null,browsing?0:progress,hover]);
  if(key===lastPaint)return;lastPaint=key;
  canvas.height=browsing?768:320;
  if(browsing){paintPlaylist(state);}else{
@@ -155,7 +161,7 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
  ctx.fillStyle='#52646a';ctx.fillRect(.06*1024,.64*320,.88*1024,12);ctx.fillStyle=state.canSeek?'#9ce2dc':'#77858b';ctx.fillRect(.06*1024,.64*320,.88*1024*progress,12);
  ctx.beginPath();ctx.arc((.06+.88*progress)*1024,.64*320+6,12,0,Math.PI*2);ctx.fill();
  const format=n=>{n=Number.isFinite(n)?Math.max(0,Math.floor(n)):0;return `${Math.floor(n/60)}:${String(n%60).padStart(2,'0')}`;};
- ctx.font='24px sans-serif';ctx.fillStyle='#d6e6eb';ctx.textAlign='left';ctx.fillText(`${format(preview===null?state.currentTime:progress*state.duration)} / ${format(state.duration)}`,62,282);ctx.fillStyle='#263f4a';ctx.fillRect(.60*1024,.82*320,.36*1024,.16*320);ctx.fillStyle='#fff';ctx.textAlign='center';ctx.fillText('Playlist',.78*1024,300);
+ ctx.font='24px sans-serif';ctx.fillStyle='#d6e6eb';ctx.textAlign='left';ctx.fillText(`${format(preview===null?state.currentTime:progress*state.duration)} / ${known?format(state.duration):'--:--'}`,62,282);ctx.fillStyle='#263f4a';ctx.fillRect(.60*1024,.82*320,.36*1024,.16*320);ctx.fillStyle='#fff';ctx.textAlign='center';ctx.fillText('Playlist',.78*1024,300);
  }
  if(hover){ctx.strokeStyle='#fff';ctx.lineWidth=3;ctx.beginPath();ctx.arc(hover.u*1024,hover.v*canvas.height,10,0,Math.PI*2);ctx.stroke();}
  gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
@@ -167,7 +173,7 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
   if(disposed)return;
   if(session.visibilityState&&session.visibilityState!=='visible'){reset();return;}
   const sources=Array.from(session.inputSources||[]).filter(s=>['left','right'].includes(s.handedness)&&s.targetRaySpace&&!s.hand&&s.gamepad?.mapping==='xr-standard'&&s.gamepad.connected!==false);
-  if(pending){const pose=sources.includes(pending)&&getPose(frame,pending.targetRaySpace,referenceSpace);if(pose&&viewer){panel=placePanel(pose.transform.matrix,viewer);pending=null;visible=true;timer.reset();}else if(!sources.includes(pending)){pending=null;}}
+  if(pending){const source=pending;pending=null;const pose=sources.includes(source)&&getPose(frame,source.targetRaySpace,referenceSpace);if(pose&&viewer){panel=placePanel(pose.transform.matrix,viewer);visible=true;timer.reset();}}
   if(!visible)return;
   const state=getState();hover=null;
   if(browsing)layout(state);
@@ -190,7 +196,7 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
      if(!visible)return;}
    }
   }
-  if(timer.update(time,!browsing&&!!(state.advancing??state.playing),!!capture||browsing)){reset();}
+  if(timer.update(time,state.advancing??state.playing,!!capture||browsing||!state.playing)){reset();}
  },
  draw(view){
   if(disposed||!visible||!panel)return;

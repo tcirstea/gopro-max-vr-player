@@ -73,7 +73,7 @@ export function createRenderer(canvas) {
   }
   function reportView(pose=null){if(mode===2){lastView=quaternionMatrix(IDENTITY_QUATERNION);orientationCallback?.(lastView.slice());return;}const view=pose?multiplyMatrix3(viewRotationMatrix(yaw,0),multiplyMatrix3(xrCenter,viewRotationMatrix(0,0,pose))):multiplyMatrix3(viewRotationMatrix(yaw,pitch),quaternionMatrix([Math.cos(roll/2),0,0,Math.sin(roll/2)]));lastView=multiplyMatrix3(stabilization,view);orientationCallback?.(lastView.slice());}
   function upload(s,i){gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,textures[i]);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,s);}
-  function uploadSource(){if(source&&(dirty||(source.tagName==='VIDEO'&&!source.paused))&&(source.tagName!=='VIDEO'||source.readyState>=2)){try{upload(source,0);}catch(error){source=null;canvas.dispatchEvent(new CustomEvent('rendererror',{detail:error.message}));}}dirty=false;}
+  function uploadSource(){if(!source){dirty=false;return;}if((dirty||(source.tagName==='VIDEO'&&!source.paused))&&(source.tagName!=='VIDEO'||source.readyState>=2)){dirty=false;try{upload(source,0);}catch(error){source=null;canvas.dispatchEvent(new CustomEvent('rendererror',{detail:error.message}));}}}
   function render(w,h,xr=false,eye=null){
     const index=stereoFlat&&(eye==='right'||(!xr&&desktopEye===1))?1:0;
     gl.uniform1i(loc('panorama'),index);
@@ -101,12 +101,12 @@ export function createRenderer(canvas) {
   function mirrorChanged(){canvas.dispatchEvent(new CustomEvent('xrmirrorchange',{detail:{enabled:desktopMirror,active:desktopMirror&&!!session,quality:mirrorQuality}}));}
   // Clear a previously mirrored image immediately on opt-out/tracking loss.
   // Never leave a stale headset frame exposed, or touch the XR layer here.
-  function clearMirror(){
+  function clearMirror(restore=true){
     if(!mirrorPainted)return;mirrorPainted=false;
     if(isLost())return;
-    const framebuffer=gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const framebuffer=restore?gl.getParameter(gl.FRAMEBUFFER_BINDING):null;
     try{gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);}
-    finally{gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);}
+    finally{if(restore)gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);}
   }
   function drawXRView(view,viewport){
     gl.viewport(viewport.x,viewport.y,viewport.width,viewport.height);
@@ -143,21 +143,26 @@ export function createRenderer(canvas) {
     drawXRView(view,viewport);
   }
   function draw(time){
-    requestAnimationFrame(draw);if(isLost()||session)return;
-    frameCallback?.(time,false);uploadSource();reportView();const {w,h}=resizeDesktop();
+    if(isLost())return;
+    requestAnimationFrame(draw);if(session)return;
+    frameCallback?.(time,false);uploadSource();reportView();const size=resizeDesktop();
+    const w=typeof gl.drawingBufferWidth==='number'?gl.drawingBufferWidth:size.w,h=typeof gl.drawingBufferHeight==='number'?gl.drawingBufferHeight:size.h;
+    if(!(w>0&&h>0))return;
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);render(w,h);
   }
   function xrDraw(time,frame){
-    if(!session||(frame.session&&frame.session!==session))return;
-    session.requestAnimationFrame(xrDraw);if(isLost())return;
+    if(!session||(frame.session&&frame.session!==session)||isLost())return;
+    session.requestAnimationFrame(xrDraw);
     xrControls.update(session,time);const pose=frame.getViewerPose(referenceSpace);
     if(!pose){viewDrag.rebase();xrPanel?.reset();clearMirror();return;}
     if(mode===2){flatView.update(pose.transform.matrix);pendingRecenter=false;}
     if(pendingRecenter){xrCenter=inverseViewRotation(pose.transform.matrix);resetHeading=headingRotation(pose.transform.matrix);yaw=0;pitch=0;roll=0;fov=Math.PI/2;pendingRecenter=false;viewDrag.rebase();}
     const dragSpace=dragSource?.gripSpace||dragSource?.targetRaySpace;
-    const controllerPose=dragSpace?frame.getPose?.(dragSpace,referenceSpace):null;
+    let controllerPose=null;
+    if(dragSpace)try{controllerPose=frame.getPose?.(dragSpace,referenceSpace)||null;}catch{controllerPose=null;}
     if(mode!==2)xrCenter=viewDrag.update(xrCenter,pose.transform.matrix,controllerPose?.transform.matrix);
     frameCallback?.(time,true);
+    if(mode===2)flatView.update(pose.transform.matrix);
     try{xrPanel?.update(session,time,frame,referenceSpace,pose.transform.matrix);}catch(error){xrPanel?.reset();panelError(error);}
     uploadSource();reportView(pose.transform.matrix);
     const layer=session.renderState.baseLayer;
@@ -312,7 +317,7 @@ export function createRenderer(canvas) {
           ended=true;
           if(session!==next)return;
           xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;pendingRecenter=false;xrCenter=quaternionMatrix(IDENTITY_QUATERNION);
-          clearMirror();session=null;referenceSpace=null;if(desktopMirror)mirrorChanged();canvas.dispatchEvent(new Event('vrend'));
+          clearMirror(false);session=null;referenceSpace=null;if(desktopMirror)mirrorChanged();canvas.dispatchEvent(new Event('vrend'));
         });
         try{
           // Moving to the headset's GPU can itself lose the context.
@@ -325,15 +330,15 @@ export function createRenderer(canvas) {
           ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           next.updateRenderState({baseLayer:new XRWebGLLayer(next,gl)});
           referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);resetHeading=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
-          if(desktopMirror)mirrorChanged();
           // No XR frame runs while hidden, so a Reset view from the computer stays
           // pending until the headset is worn again.
           next.addEventListener('visibilitychange',()=>{if(session===next){xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;if(next.visibilityState!=='visible')clearMirror();}});
           next.requestAnimationFrame(xrDraw);
+          if(desktopMirror)mirrorChanged();
         }catch(error){
           // Preserve the original setup error even if runtime cleanup also fails.
           if(!ended){try{await next.end();}catch{}}
-          if(session===next){session=null;referenceSpace=null;}
+          if(session===next){session=null;referenceSpace=null;if(desktopMirror)mirrorChanged();}
           throw error;
         }
       })();
@@ -342,7 +347,7 @@ export function createRenderer(canvas) {
     }
   };
   const vr=document.getElementById('vr');if(vr){
-    let supported=true,busy=false,checks=0;
+    let supported=!!navigator.xr,busy=false,checks=0;
     // Preserve manual exit if headset support changes or automatic exit fails.
     const syncButton=()=>{
       const lost=isLost();

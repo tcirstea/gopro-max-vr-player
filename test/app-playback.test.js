@@ -1,4 +1,5 @@
 import {resolvePlaylistSeek} from '../src/playlist-seek.js';
+import {createNativeAudio} from '../src/native-audio.js';
 import {createNextClipPreloader,shouldPreloadNext} from '../src/next-clip-preload.js';
 import {installKeyboardControls} from '../src/keyboard-controls.js';
 import {createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS} from '../src/playlist-model.js';
@@ -126,6 +127,17 @@ test('a late duration cannot revive the controls of a clip that failed or is sti
  h.video.duration=20;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/No playable video picture/);
  h.context.selectClip(1);await settle();h.video.videoWidth=320;h.video.opened(20);h.video.fail();
  h.video.duration=21;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/could not decode/);
+});
+
+test('a browser load error releases the rest of the playlist for previews and ignores late readiness',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);await settle();
+ assert.equal(h.previews.length,0,'loading the first clip blocks previews');
+ h.video.fail();await settle();
+ assert.deepEqual(h.previews.map(item=>item.file),clips);
+ assert.equal(h.revoked.length,1);
+ h.video.opened();await settle();
+ assert.equal(h.el('play').disabled,true);assert.match(h.text('status'),/could not decode/);
+ assert.equal(h.el('next').disabled,false);
 });
 
 /** Pick a clip as the playlist windows do, which hides the controls. */
@@ -305,4 +317,156 @@ test('a spatial failure is shown as a stereo fallback that only an explicit choi
 test('npm start serves the checkout to this computer only',()=>{
  const {scripts}=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
  assert.match(scripts.start,/--bind 127\.0\.0\.1\b/,'the folder can hold recordings and .git, and http.server lists directories');
+});
+test('error-recovery restore in runRelativeSeek ignores replan input and requires restored === true',async()=>{
+ let opens=0;
+ const h=setup({inspect:async file=>{opens++;if(file===clips[1])throw Error('dest broken');return {nativeCandidate:false,tracks:[],videoTracks:[{}]};}});
+ await openAt(h,clips,18,{playing:false});
+ // Force destination open attempt on clip 1, which fails and restores clip 0 (browser video)
+ const seeking=h.context.seekRelative(5);await settle();
+ // Extra seek input arrives while clip 0 is restoring as a browser video
+ h.context.seekRelative(5);await settle();
+ assert.equal(h.text('filename'),'one.mp4');
+ h.video.opened();h.video.seekDone();await seeking;await settle();
+ assert.match(h.text('status'),/Kept the original position/);
+ assert.equal(h.text('filename'),'one.mp4');assert.equal(h.video.currentTime,18);
+});
+test('native openFile clears mediaOpening before resuming and leaves manual Play unbounded',async()=>{
+ const calls=[];let release,openingDuringPlay;
+ const h=setup({native:player=>{
+  const origPlay=player.play.bind(player);
+  player.play=options=>{
+   calls.push(options);
+   openingDuringPlay=vm.runInContext('mediaOpening',h.context);
+   return new Promise(r=>{release=()=>{r(origPlay());};});
+  };
+ }});
+ await h.context.setPlaylist(natives);
+ const manual=h.context.togglePlayback();
+ assert.equal(calls.at(-1),undefined,'manual play has no timeout');
+ release();await manual;
+ const auto=h.context.selectClip(1,true);await settle();
+ assert.equal(openingDuringPlay,false,'mediaOpening cleared before resumeWhenReady awaits play()');
+ assert.equal(calls.at(-1)?.timeoutMs,5000,'clip changes have a five-second audio resume timeout');
+ release();await auto;
+});
+test('Next tolerates a two-second audio resume but releases playback if the device stays blocked',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const saved=globalThis.AudioContext;
+ t.after(()=>{if(saved===undefined)delete globalThis.AudioContext;else globalThis.AudioContext=saved;});
+ let blocked=false;
+ globalThis.AudioContext=class{
+  state='suspended';
+  createGain(){return {gain:{},connect(){},disconnect(){}};}
+  resume(){return new Promise(resolve=>{if(!blocked)setTimeout(()=>{this.state='running';resolve();},2000);});}
+ };
+ const h=setup({native:player=>{
+  if(player.file===natives[0])return;
+  const play=player.play.bind(player);
+  player.play=async options=>{
+   const audio=await createNativeAudio({audioTracks:[{kind:'pcm-s32le',mode:'stereo',sampleRate:48000,samples:[]}]});
+   try{await audio.unlock(false,options);}finally{audio.close();}
+   return play();
+  };
+ }});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ h.el('next').emit('click');await settle();
+ t.mock.timers.tick(1500);await settle();
+ assert.doesNotMatch(h.text('status'),/Playback blocked/);
+ t.mock.timers.tick(500);await settle();
+ assert.equal(h.players[1].playing,true);assert.equal(h.text('play'),'Pause');
+ assert.doesNotMatch(h.text('status'),/Playback blocked/);
+ blocked=true;h.el('next').emit('click');await settle();
+ t.mock.timers.tick(5000);await settle();
+ assert.equal(h.players[2].playing,false);assert.equal(h.text('play'),'Play');
+ assert.match(h.text('status'),/Playback blocked: .*Audio device did not resume\. Press Play to continue\./);
+ assert.equal(vm.runInContext('pendingPlayback',h.context),0);
+});
+test('suspended/interrupted AudioContext shows resume message and user controls invoke resumeAudio()',async()=>{
+ let resumes=0;
+ const h=setup({native:player=>{
+  player.resumeAudio=()=>{resumes++;return Promise.reject(Error('ignored'));};
+ }});
+ await h.context.setPlaylist(natives);
+ const player=h.players[0];
+ for(const contextState of ['suspended','interrupted']){
+  player.notify({playing:true,buffering:true,audio:{available:true,modes:['stereo'],mode:'stereo',contextState}});
+  assert.equal(h.text('playback-state'),'Audio device suspended… Click the video to resume, or pause and press Play again.');
+ }
+ player.notify({playing:true,buffering:true,audio:{available:true,modes:['stereo'],mode:'stereo',contextState:'running'}});
+ assert.match(h.text('playback-state'),/^Buffering paired video frames/);
+ h.el('muted').checked=false;h.el('muted').emit('change');
+ h.el('volume').value=.5;h.el('volume').emit('input');
+ h.el('seek').value=250;h.el('seek').emit('input');
+ h.el('audio-mode').value='stereo';h.el('audio-mode').emit('change');
+ assert.equal(resumes,4);
+});
+test('canvas clicks and XR mute and seek can resume suspended native audio without pausing',async()=>{
+ let resumes=0;
+ const h=setup({native:player=>{player.resumeAudio=()=>{resumes++;};}});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ const player=h.players[0];
+ player.audioState.contextState='suspended';player.notify({buffering:true});
+ assert.equal(h.text('play'),'Pause');
+ h.el('canvas').emit('click');assert.equal(resumes,1);
+ h.el('canvas').emit('xrpanelaction',{detail:{action:'mute'}});assert.equal(resumes,2);
+ h.el('canvas').emit('xrpanelaction',{detail:{action:'seek',value:.25}});assert.equal(resumes,3);
+ h.el('canvas').emit('xrseek',{detail:5});assert.equal(resumes,4);
+ assert.equal(player.playing,true);
+ assert.deepEqual(player.seeks,[5,10]);
+});
+test('mono track satisfies stereo preference and allows switching back from ambisonic',async()=>{
+ const h=setup({native:player=>{
+  player.audioState=player.file===natives[0]?{available:true,modes:['mono'],mode:'mono'}:{available:true,modes:['mono','ambisonic'],mode:'mono'};
+ }});
+ h.el('muted').checked=false;h.el('muted').emit('change');
+ await h.context.setPlaylist(natives);
+ assert.doesNotMatch(h.text('status'),/unavailable/);
+ assert.equal(h.text('audio-mode-note'),'Current clip: mono audio.');
+ await h.context.selectClip(1,false);
+ h.el('audio-mode').value='ambisonic';h.el('audio-mode').emit('change');
+ assert.deepEqual(h.players[1].modes,['ambisonic']);
+ h.el('audio-mode').value='stereo';h.el('audio-mode').emit('change');
+ assert.deepEqual(h.players[1].modes,['ambisonic','stereo']);
+});
+test('canceled or failed cross-playlist seek resets preloadResumeAfter so preloading can resume',async()=>{
+ const h=setup({readDuration:async()=>{throw Error('no duration');}});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ h.players[0].currentTime=18;await h.context.seekRelative(5);
+ assert.equal(vm.runInContext('preloadResumeAfter',h.context),null);
+ h.players[0].notify({playing:true,buffering:false,preparing:false,currentTime:18,duration:20});await settle();
+ assert.equal(h.prepared,1,'preload runs after failed cross-clip seek staying on current clip');
+ const h2=setup({readDuration:()=>new Promise(()=>{})});
+ await h2.context.setPlaylist(natives);await h2.context.togglePlayback();
+ h2.players[0].currentTime=18;h2.context.seekRelative(5);await settle();
+ h2.context.cancelRelativeSeek(true);
+ assert.equal(vm.runInContext('preloadResumeAfter',h2.context),null);
+});
+test('browser video at readyState 2 near EOF keeps preload only when buffered to within 0.25s of duration',async()=>{
+ const h=setup();await openAt(h,clips,19,{playing:true});
+ h.video.time=19.5;h.video.readyState=3;h.video.emit('timeupdate');await settle();
+ assert.equal(h.prepared,1);
+ h.video.readyState=2;h.video.buffered={length:1,end:()=>19.8};
+ h.video.emit('timeupdate');await settle();
+ assert.equal(h.prepared,1,'buffered to within 0.25s does not discard preload');
+ // Now simulate unbuffered readyState 2 -> discards preload, so returning to readyState 3 starts a new one
+ h.video.buffered={length:1,end:()=>19.0};h.video.emit('timeupdate');await settle();
+ h.video.readyState=3;h.video.emit('timeupdate');await settle();
+ assert.equal(h.prepared,2,'unbuffered readyState 2 canceled the preload');
+});
+test('finishBrowserLoad does not complete while video.seeking is true and failed browser load does not leak blob',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);
+ h.video.duration=20;h.video.readyState=2;h.video.seeking=true;h.video.emit('loadeddata');
+ assert.equal(h.el('play').disabled,true,'seeking prevents premature finishBrowserLoad');
+ h.video.seeking=false;h.video.emit('seeked');
+ assert.equal(h.el('play').disabled,false);
+ // Ensure no pendingBlob survives a failed loadBrowserVideo
+ let closed=0;
+ const prepared={info:{nativeCandidate:false,tracks:[],videoTracks:[{}]},blob:{size:32*1024*1024},close(){closed++;this.blob=null;}};
+ const origCreate=h.context.URL.createObjectURL;
+ h.context.URL.createObjectURL=()=>{throw Error('oom');};
+ await h.context.openFile(clips[1],{prepared});
+ h.context.URL.createObjectURL=origCreate;
+ assert.equal(closed,1);assert.equal(prepared.blob,null);
+ assert.equal(vm.runInContext('typeof pendingBlob',h.context),'undefined');
 });

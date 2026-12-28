@@ -13,13 +13,16 @@ export function readGoProInfo(view, box) {
     while (at < end) {
       // GoPro reserves zero-filled space after the static records. Accept only
       // an entirely zero tail, never skip arbitrary malformed bytes.
-      if (view.getUint8(at) === 0 && new Uint8Array(view.buffer, view.byteOffset + at, end - at).every(byte => byte === 0)) return;
+      if (view.getUint8(at) === 0) {
+        if (new Uint8Array(view.buffer, view.byteOffset + at, end - at).every(byte => byte === 0)) return;
+        throw new Error('Invalid GPMF length');
+      }
       if (++records > MAX_RECORDS || at + 8 > end) throw new Error('Invalid GPMF header');
       const key = ascii(at, 4), type = view.getUint8(at + 4), size = view.getUint8(at + 5), count = view.getUint16(at + 6);
       const data = at + 8, length = size * count, next = data + Math.ceil(length / 4) * 4;
-      if (!size || next > end) throw new Error('Invalid GPMF length');
+      if ((!size && count > 0) || next > end) throw new Error('Invalid GPMF length');
       if (key === 'DEVC' && type === 0) walk(data, data + length, depth + 1, true);
-      else if (inDevice && type === 0x63 && length > 0 && length <= 128 && ['MINF', 'FMWR'].includes(key)) {
+      else if (inDevice && type === 0x63 && size > 0 && length > 0 && length <= 128 && ['MINF', 'FMWR'].includes(key)) {
         const text = ascii(data, length).replace(/\0+$/, '').trim();
         if (text && /^[\x20-\x7e]+$/.test(text)) result[key === 'MINF' ? 'cameraModel' : 'cameraFirmware'] = text;
       }

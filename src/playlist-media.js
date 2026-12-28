@@ -87,7 +87,7 @@ function browserThumbnail(file, signal) {
       if (finished) return;
       finished = true;
       signal.removeEventListener('abort', abort);
-      video.onloadedmetadata = video.onloadeddata = video.onseeked = video.onerror = null;
+      video.onloadedmetadata = video.onloadeddata = video.oncanplay = video.onseeked = video.onerror = null;
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -107,9 +107,12 @@ function browserThumbnail(file, signal) {
     video.onerror = abort;
     video.onloadedmetadata = () => {
       const middle = Number.isFinite(video.duration) && video.duration > 0 ? video.duration / 2 : 0;
+      const ready = () => { if (!video.seeking) capture(); };
       video.onseeked = capture;
-      video.onloadeddata = () => { if (!video.seeking) capture(); };
-      try { video.currentTime = middle; } catch { capture(); }
+      video.onloadeddata = ready;
+      video.oncanplay = ready;
+      try { video.currentTime = middle; } catch { capture(); return; }
+      if (!video.seeking && video.readyState >= 2) capture();
     };
     try { url = URL.createObjectURL(file); video.src = url; video.load(); } catch { finish(null); }
   });

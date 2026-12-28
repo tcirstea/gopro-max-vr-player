@@ -121,18 +121,18 @@ test('pending playback from an old clip cannot suppress new previews or clear a 
 test('saved opt-out is respected, missing previews retry on opt-in, and completed ones remain', async()=>{
  const h=setup({storage:{getItem:key=>key.endsWith('.generateThumbnails')?'false':null,setItem(){}},thumbnail:async(_file,{generate})=>generate?{thumbnailSource:'Generated midpoint frame'}:null});
  await h.context.setPlaylist(files);await flush();
- assert.equal(h.el('generate-thumbnails').checked,false);assert.ok(h.previews.every(p=>p.generate===false));assert.ok(h.state().items.every(item=>item.thumbnailDone&&!item.thumbnail));
+ assert.equal(h.el('generate-thumbnails').checked,false);assert.equal(h.previews.length,0);assert.ok(h.state().items.every(item=>!item.thumbnailDone&&!item.thumbnail));
  h.el('generate-thumbnails').checked=true;h.el('generate-thumbnails').emit('change');await flush();
- assert.equal(h.previews.length,4);assert.ok(h.state().items.every(item=>item.thumbnail&&item.thumbnailSource==='Generated midpoint frame'));
- h.el('generate-thumbnails').checked=false;h.el('generate-thumbnails').emit('change');await flush();assert.equal(h.previews.length,4);assert.ok(h.state().items.every(item=>item.thumbnail));
- await h.context.setPlaylist([files[0]]);await flush();assert.equal(h.previews.at(-1).generate,false);assert.equal(h.state().items[0].thumbnail,null);
+ assert.equal(h.previews.length,2);assert.ok(h.state().items.every(item=>item.thumbnail&&item.thumbnailSource==='Generated midpoint frame'));
+ h.el('generate-thumbnails').checked=false;h.el('generate-thumbnails').emit('change');await flush();assert.equal(h.previews.length,2);assert.ok(h.state().items.every(item=>item.thumbnail));
+ await h.context.setPlaylist([files[0]]);await flush();assert.equal(h.previews.length,2);assert.equal(h.state().items[0].thumbnail,null);assert.equal(h.state().items[0].thumbnailDone,false);
 });
 test('turning generation off cancels the active decoder and discards its late result', async()=>{
  const pending=deferred();const h=setup({thumbnail:(_file,{generate})=>generate?pending.promise:Promise.resolve(null)});
  await h.context.setPlaylist(files);await flush();h.el('generate-thumbnails').checked=true;h.el('generate-thumbnails').emit('change');await flush();
- const active=h.previews.at(-1);assert.equal(active.generate,true);
+ const active=h.previews.at(-1);assert.equal(active.generate,true);const before=h.previews.length;
  h.el('generate-thumbnails').checked=false;h.el('generate-thumbnails').emit('change');assert.equal(active.signal.aborted,true);
- pending.resolve({thumbnailSource:'stale generated preview'});await flush();assert.ok(h.state().items.every(item=>item.thumbnail===null));assert.equal(h.previews.at(-1).generate,false);
+ pending.resolve({thumbnailSource:'stale generated preview'});await flush();assert.ok(h.state().items.every(item=>item.thumbnail===null&&!item.thumbnailDone));assert.equal(h.previews.length,before);
 });
 test('browser-only settings do not add XR setting actions or reset play/view preferences', async()=>{
  const h=setup();await h.context.setPlaylist(files);await flush();h.players[0].playing=true;
@@ -206,4 +206,32 @@ test('VR caption reads the live selection through delayed metadata, queue replac
  await h.context.setPlaylist([{name:'replacement.mp4',size:3}]);assert.equal(caption().name,'replacement.mp4');assert.equal(caption().date,'Reading file date…');
  h.el('demo').emit('click');pending[2].resolve({dateTaken:Date.UTC(2020,0,1)});await flush();assert.equal(caption(),null);
  await h.context.setPlaylist(files);h.windows.pagehide();pending[3].resolve({dateTaken:Date.UTC(2020,0,1)});await flush();assert.equal(caption(),null);
+});
+test('enrichPlaylist skips fileCreated re-sort and only cancels seek when dateTaken order changes', async()=>{
+ const one=deferred(),two=deferred();
+ const h=setup({metadata:file=>file===files[0]?one.promise:two.promise});
+ await h.context.setPlaylist(files);
+ h.context.sortPlaylist('fileCreated',false);
+ const revBeforeFileCreated=vm.runInContext('transportRevision',h.context);
+ one.resolve({dateTaken:100});await flush();
+ assert.equal(vm.runInContext('transportRevision',h.context),revBeforeFileCreated);
+ // Switch to dateTaken: item 0 already has dateTaken 100, item 1 is null -> order [0, 1]
+ const a=deferred(),b=deferred();
+ const h2=setup({metadata:file=>file===files[0]?a.promise:b.promise});
+ await h2.context.setPlaylist(files);
+ h2.context.sortPlaylist('dateTaken',false);
+ const revUnchanged=vm.runInContext('transportRevision',h2.context);
+ a.resolve({dateTaken:100});await flush();
+ assert.equal(vm.runInContext('transportRevision',h2.context),revUnchanged,'unchanged dateTaken order must not bump transportRevision');
+ b.resolve({dateTaken:50});await flush();
+ assert.ok(vm.runInContext('transportRevision',h2.context)>revUnchanged,'changed dateTaken order updates playlist and bumps transportRevision');
+ assert.equal(h2.state().items[0].file,files[1]);
+});
+test('background thumbnails wait while a browser video is loading and start once ready paused', async()=>{
+ const h=setup();
+ h.context.inspectFile=async()=>({nativeCandidate:false,tracks:[],videoTracks:[{}]});
+ await h.context.setPlaylist([{name:'a.mp4',size:100},{name:'b.mp4',size:200}]);await flush();
+ assert.equal(h.previews.length,0,'no thumbnails while browser video is still loading');
+ const video=h.el('video');video.readyState=2;video.videoWidth=320;video.videoHeight=180;video.duration=10;video.emit('loadeddata');await flush();
+ assert.equal(h.previews.length,2,'thumbnails run once browser video finishes loading paused');
 });

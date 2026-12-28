@@ -82,7 +82,7 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
     reservedBytes-=bytes;
     // A reader may already be waiting when a prefetch fails. All such readers
     // share one foreground retry, whose failure reaches finishRequests().
-    if(entry.speculative)entry.state='retry';
+    if(entry.speculative||!entry.refs)entry.state='retry';
     else{entry.state='error';entry.error=error;}
    }else{entry.state='ready';entry.data=data;entry.lastUse=++clock;}
    queueDrain();
@@ -146,7 +146,7 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
    if(keys.length>2)return Promise.reject(new Error('Sample exceeds the chunk buffer safety limit.'));
    current[trackIndex]=keys;
    const needed=keys.map(entryFor);
-   needed.forEach(entry=>{entry.refs++;entry.lastUse=++clock;});
+   needed.forEach(entry=>{if(entry.state==='error'&&!entry.refs){entry.state='retry';delete entry.error;}entry.refs++;entry.lastUse=++clock;});
    if(needed.every(entry=>entry.state==='ready'))stats.cacheHits++;
    if(needed.some(entry=>entry.speculative&&(entry.state==='ready'||entry.state==='loading')))stats.prefetchHits++;
    if(prefetch)updateAhead(sample,trackIndex,sampleIndex,keys);

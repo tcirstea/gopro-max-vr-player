@@ -127,3 +127,15 @@ test('either index trigger reveals once per press, with held entry, focus and re
  h.session.inputSources=[];tick(160);h.session.inputSources=[h.left,h.input];tick(180);assert.equal(shown.length,2);
  controls.reset();tick(200);assert.equal(shown.length,2);
 });
+
+test('clicking one thumbstick does not clear the other stick seek direction or bypass 500ms repeat',()=>{
+ const h=dualHarness();h.tick(0);
+ h.input.gamepad.axes=[0,0,1,0];h.tick(20);assert.deepEqual(h.calls.seek,[5]);
+ h.left.gamepad.buttons[3].pressed=true;h.tick(40);assert.equal(h.calls.reset,1);assert.deepEqual(h.calls.seek,[5]);
+ h.tick(60);h.tick(519);assert.deepEqual(h.calls.seek,[5],'no duplicate seek before 500ms repeat');
+ h.tick(520);assert.deepEqual(h.calls.seek,[5,5],'normal repeat resumes at 500ms');
+ // Reset click still suppresses zoom on the reset frame when the other stick is held vertically.
+ h.left.gamepad.buttons[3].pressed=false;h.input.gamepad.axes=[0,0,0,-1];h.tick(540);
+ const zoomCount=h.calls.zoom.length;h.left.gamepad.buttons[3].pressed=true;h.tick(560);
+ assert.equal(h.calls.reset,2);assert.equal(h.calls.zoom.length,zoomCount);
+});

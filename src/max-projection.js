@@ -24,7 +24,7 @@ export function maxCoordinates([x,y,z],layout=MAX_LAYOUTS[0]) {
   const {width,height,side,center,blend}=layout;
   let x1,x2,alpha=0;
   if(face==='front'||face==='back')x1=x2=side+u*center;
-  else {const start=face==='right'||face==='top'?side+center:0;const q=blend/side;const l=(1-2*q)*u;const r=l+2*q; x1=start+l*side;x2=start+r*side;alpha=Math.max(0,Math.min(1,(l-.5+2*q)/(2*q)));}
+  else {const start=face==='right'||face==='top'?side+center:0;const q=blend/side;const l=(1-2*q)*u;const r=l+2*q; x1=start+l*side;x2=start+r*side;alpha=q>0?Math.max(0,Math.min(1,(l-.5+2*q)/(2*q))):0;}
   const clampX=n=>Math.max(.5,Math.min(width-.5,n))/width;
   return {face,track,uv1:[clampX(x1),Math.max(.5,Math.min(height-.5,v*height))/height],uv2:[clampX(x2),Math.max(.5,Math.min(height-.5,v*height))/height],alpha};
 }
@@ -42,6 +42,6 @@ vec4 sampleMax(vec3 d){
  float side=maxSize.z;float center=maxSize.w;
  if(face==1.)return maxTex(track,vec2(side+t.x*center,t.y*maxSize.y));
  float offset=face==2.?side+center:0.;float q=maxBlend/side;float l=(1.-2.*q)*t.x;float r=l+2.*q;
- float alpha=clamp((l-.5+2.*q)/(2.*q),0.,1.);
+ float alpha=q>0.?clamp((l-.5+2.*q)/(2.*q),0.,1.):0.;
  return mix(maxTex(track,vec2(offset+l*side,t.y*maxSize.y)),maxTex(track,vec2(offset+r*side,t.y*maxSize.y)),alpha);
 }`;

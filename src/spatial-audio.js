@@ -45,7 +45,7 @@ export function listenerOrientation(rotation=IDENTITY){
 function discrete(node,channels){node.channelCount=channels;node.channelCountMode='explicit';node.channelInterpretation='discrete';return node;}
 function coordinates(node,kind,values,time){
  const names=kind==='position'?['positionX','positionY','positionZ']:kind==='forward'?['forwardX','forwardY','forwardZ']:['upX','upY','upZ'];
- if(names.every(name=>node[name]?.setValueAtTime)){names.forEach((name,i)=>node[name].setValueAtTime(values[i],time));return true;}
+ if(names.every(name=>node[name]?.setValueAtTime)){names.forEach((name,i)=>{node[name].cancelScheduledValues?.(time);node[name].setValueAtTime(values[i],time);});return true;}
  return false;
 }
 
@@ -81,11 +81,14 @@ export function createSpatialAudio(context,destination=context.destination){
   }
   const listener=context.listener;
   if(!coordinates(listener,'position',[0,0,0],context.currentTime))listener.setPosition(0,0,0);
+  let lastOrientation=null;
   function setListenerOrientation({forward,up}){
    if(closed)return;
+   if(lastOrientation&&forward.every((v,i)=>Math.abs(v-lastOrientation.forward[i])<=1e-6)&&up.every((v,i)=>Math.abs(v-lastOrientation.up[i])<=1e-6))return;
    const now=context.currentTime;
    if(listener.forwardX?.setValueAtTime&&listener.upX?.setValueAtTime){coordinates(listener,'forward',forward,now);coordinates(listener,'up',up,now);}
    else listener.setOrientation(...forward,...up);
+   lastOrientation={forward:[...forward],up:[...up]};
   }
   function setViewRotation(rotation){if(!closed)setListenerOrientation(listenerOrientation(rotation));}
   setViewRotation(IDENTITY);

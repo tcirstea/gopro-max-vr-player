@@ -47,3 +47,15 @@ test('a rejected first support check does not leave Enter VR dead, and programma
  assert.equal(h.button.title,'Exit immersive headset view');
  await h.renderer.enterVR();assert.equal(h.button.textContent,'Enter VR');assert.equal(h.button.disabled,false);
 });
+
+test('programmatic enterVR without navigator.xr keeps #vr disabled',async t=>{
+ const keys=['requestAnimationFrame','document','navigator'],saved=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+ t.after(()=>{for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}});
+ const button=Object.assign(new EventTarget(),{disabled:true,textContent:'Enter VR',title:''});
+ const gl=new Proxy({getShaderParameter:()=>true,getProgramParameter:()=>true,isContextLost:()=>false},{get:(o,k)=>k in o?o[k]:/^[A-Z_0-9]+$/.test(k)?1:()=>({})});
+ const canvas=Object.assign(new EventTarget(),{getContext:()=>gl});
+ for(const [k,value] of Object.entries({requestAnimationFrame(){},document:{getElementById:id=>id==='vr'?button:null},navigator:{}}))Object.defineProperty(globalThis,k,{value,configurable:true,writable:true});
+ const renderer=createRenderer(canvas);
+ await assert.rejects(renderer.enterVR(),/WebXR is unavailable/);
+ assert.equal(button.disabled,true);assert.match(button.title,/No immersive/);
+});

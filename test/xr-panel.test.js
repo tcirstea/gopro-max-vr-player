@@ -387,3 +387,50 @@ test('panel and caption are not drawn mirrored from behind, and browsing does no
  for(let i=0;i<10;i++){h.state.currentTime+=.1;h.panel.draw(front);}
  assert.equal(uploads,browsingUploads);
 });
+
+test('VR panel accumulates two seconds of active playback across repeated buffering',t=>{
+ const h=harness(t);h.state.playing=true;
+ // Each tick is 16 ms. Buffer every other tick to simulate a slow decoder.
+ for(let i=0;i<124;i++){
+  h.state.advancing=true;h.tick();
+  h.state.advancing=false;h.tick();
+ }
+ assert.equal(panelVisible(h),true,'buffering time does not count');
+ h.state.advancing=true;h.tick();
+ assert.equal(panelVisible(h),false,'buffering does not restart the timer');
+});
+
+test('pausing gives the VR panel a fresh two seconds after playback resumes',t=>{
+ const h=harness(t);h.state.playing=h.state.advancing=true;
+ for(let i=0;i<124;i++)h.tick();
+ h.state.playing=h.state.advancing=false;h.tick();
+ h.state.playing=h.state.advancing=true;
+ for(let i=0;i<124;i++)h.tick();
+ assert.equal(panelVisible(h),true);
+ h.tick();assert.equal(panelVisible(h),false);
+});
+
+test('pending reveal clears when getPose returns null without wedging other hand or popping up later',t=>{
+ const h=harness(t);h.panel.reset();h.rays.delete(h.right.targetRaySpace);
+ h.panel.show(h.right);h.tick();assert.equal(panelVisible(h),false);
+ // Regaining tracking later must not trigger a delayed phantom popup.
+ h.rays.set(h.right.targetRaySpace,identity());h.tick();assert.equal(panelVisible(h),false);
+ // An untracked reveal attempt must not wedge pending or block the other hand.
+ h.rays.delete(h.right.targetRaySpace);h.panel.show(h.right);h.tick();
+ h.panel.show(h.left);h.tick();assert.equal(panelVisible(h),true);
+});
+
+test('non-finite duration formats as --:-- and non-finite time/duration keep progress finite',t=>{
+ const h=harness(t),labels=[],rects=[],arcs=[];
+ h.ctx.fillText=text=>labels.push(text);
+ h.ctx.fillRect=(...args)=>rects.push(args);
+ h.ctx.arc=(...args)=>arcs.push(args);
+ const view={projectionMatrix:identity(),transform:{inverse:{matrix:identity()}}};
+ for(const [duration,currentTime,expected] of [[Infinity,25,'0:25 / --:--'],[NaN,NaN,'0:00 / --:--'],[100,NaN,'0:00 / 1:40'],[0,0,'0:00 / 0:00']]){
+  labels.length=0;rects.length=0;arcs.length=0;
+  h.state.duration=duration;h.state.currentTime=currentTime;h.panel.draw(view);
+  assert.ok(labels.includes(expected),`${duration}/${currentTime}: ${labels}`);
+  for(const r of rects)assert.ok(r.every(Number.isFinite),`finite fillRect for ${duration}/${currentTime}`);
+  for(const a of arcs)assert.ok(a.every(Number.isFinite),`finite arc for ${duration}/${currentTime}`);
+ }
+});

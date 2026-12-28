@@ -403,3 +403,34 @@ All 536 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --c
 - In mocked WebXR sessions, losing the graphics context while waiting for a reference space stopped layer setup. If automatic exit failed during playback, **Exit VR** remained available for a manual retry.
 
 Real browser wheel input, headset sessions and headphone listening remain unverified in this pass.
+
+## Parallel review and spatial audio hardening (2026-12-28)
+
+Four-way code review covering experimental 3D-mapped spatial audio, native playback/demux/chunked I/O/stabilization, renderer/WebXR/fullscreen controls, and app orchestration/playlist/spatial lab, starting from `main` after PR #3/#4 (baseline 536 tests). After fixes and 52 added synthetic regression tests, **588/588 tests passed** on Node v22.23.5, every JavaScript module in `src/` and `test/` passed `node --check`, and `git diff --check` passed.
+
+- **Spatial headphones and native audio.** Confirmed 3D coordinate mapping, ACN/SN3D decode gains, and Linkwitz-Riley crossover phase alignment; fixed `AudioContext` constructor fallback when a device rejects `{sampleRate}`, context replacement on cross-rate mode switches, `statechange` tracking and suspended-device UI/recovery on interaction, bounded automatic-playback `resume()` timeout so auto-advance cannot hang `pendingPlayback`, `AudioParam` listener caching and `cancelScheduledValues` at frozen timestamps, 4 ms near-horizon scheduling safety margin, smooth 5 ms gain ramps where supported, `'stereo'` selection fallback to `'mono'` tracks, `setMuted` closed guard, and empty `mdhd`/`elst` and v1 `stsd` bounds checks in `audio-demux.js`.
+- **Native playback, demux, chunked I/O and stabilization.** Propagated demuxed sample durations and track-0 stabilization through `s.inFlight` instead of the hardcoded 33367 µs fallback and timestamp-keyed `orientations` map; allowed paused seeks to display the first available paired frame; closed `shown` frames and stopped `rAF` on failure; fixed canceled foreground chunk reads poisoning later readers in `chunked-input.js`; deferred GPMF `SCAL`/`TSMP` decoding to `CORI`/`IORI` streams and accepted empty `size=0, count=0` KLV records; hardened `mdhd`/`elst`/`stts`/`ctts` validation, `createSampleReader` request ordering, large-file `prepare()` deduplication, and `blend === 0` projection guard.
+- **Renderer, WebXR and fullscreen controls.** Reset the VR panel auto-hide timer across pause and buffering; cleared `pending` panel reveals when controller pose is unavailable; formatted non-finite durations as `--:--`; preserved `dirty` video uploads while `readyState < 2`; respected clamped `gl.drawingBufferWidth`/`Height` on desktop; guarded `enterVR()` mirror state, `getPose()`, flat-view transition timing, ended-session framebuffer rebind, post-context-loss `rAF`, and missing `navigator.xr`; prevented stick-click from triggering a duplicate seek on the other stick; retained keyboard focus from `#playback-controls`/`#playlist` on fullscreen entry.
+- **App, playlist, preload and spatial lab.** Stopped marking clips `"No supported preview"` when thumbnail generation is disabled; hardened relative-seek error recovery and `preloadResumeAfter` reset; avoided spurious re-sorts in `enrichPlaylist`; avoided clearing completed preloads on browser final-frame `readyState === 2`; preserved desktop Exit VR/controls during VR playlist selection; guarded `finishBrowserLoad()` against `video.seeking`, `playlistBrowser.close()` focus restore, `browserThumbnail()` `canplay`/instant capture, `consider()` file identity, `pendingBlob` leak, crosshair centering and disabled file button style; hardened spatial-lab context loss, mirror/eye sync, XR `advancing` state, and service-worker `only-if-cached` passthrough.
+
+Not verified in this pass: real browser Web Audio/HEVC/WebGL playback, physical headset sessions, headphone localization with camera originals (Google Drive was not connected in this environment; all fixtures are synthetic), and `src/spatial/decoder.c` (bounds-check findings left for the next WASM rebuild so `decoder.c` stays matched to the committed LGPL binaries).
+
+### Independent review of PR #5 (2026-12-28)
+
+After the review fixes, all 596 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --check` passed.
+
+- A pending Play followed a switch to a different sample rate even when the old device never finished resuming. Pause canceled the request and automatic playback kept its timeout. A paused seek could preview a later frame without skipping the audio or stalling the clock.
+- The 4 ms restart margin above interrupted audio that was still playing. The scheduler now extends it until the scheduled interval actually runs out. Simulations at 44.1 and 48 kHz checked adjacent output frames across rate changes and fallback to stereo. Buffer offsets remain in source frames.
+- Original MAX clips exercised both input strategies. With real file reads and simulated Web Audio, all four spatial channels matched FFmpeg through the common endpoint. Repeated mode switches and injected transient read failures reached the end with mocked video and AAC decoders. An independent headphone model put a known front source on the expected side after opposite head turns.
+- Additional tests covered a failed video blocking later playlist previews, recovery of suspended audio through desktop and VR controls, and malformed zero padding in static and timed metadata.
+
+The scheduling and direction tests do not measure device latency, audible clicks, or localization in a real headset. Browser and headset listening checks remain open.
+
+### PR #5 follow-up review (2026-12-28)
+
+All 598 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --check` passed.
+
+- Repeated buffering used to restart the VR panel timer indefinitely. Alternating playback and buffering now hides the panel after two seconds of active playback. A pause still resets the timer.
+- A simulated two-second device resume used to block Next. It now starts the new clip. A device that never resumes releases the pending request after five seconds and leaves Play available.
+- Rounding each slice start to a device frame shifted the resampling phase. The scheduler now keeps source-frame start times. Tests check consecutive output frames at 48 and 44.1 kHz in both directions, 11.025 to 96 kHz, and one-frame slices at 48 to 24 kHz.
+- Two original MAX recordings passed offline checks with simulated 48 and 44.1 kHz devices. All four channels before resampling matched FFmpeg through the shared endpoint. The modeled output intervals had no missing or repeated frames. This does not validate browser resampling quality or physical headset playback.

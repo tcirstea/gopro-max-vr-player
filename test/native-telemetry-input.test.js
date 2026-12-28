@@ -93,3 +93,25 @@ test('zero-filled GPMF tail padding is accepted, nonzero garbage is not',()=>{
  const garbage=Buffer.concat([packet(0),Buffer.alloc(63),Buffer.from([1])]);
  assert.throws(()=>parseGpmfOrientation(garbage),/length|Truncated/);
 });
+
+test('one-microsecond decoder timestamp drift preserves stabilization without snapping to identity',async()=>{
+ const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
+ const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),frames=[],rotations=[];
+ class Decoder{
+  static async isConfigSupported(){return {supported:true};}
+  constructor(options){this.options=options;this.state='configured';}
+  configure(){}
+  decode(chunk){queueMicrotask(()=>{if(this.state==='closed')return;const frame={timestamp:chunk.timestamp+1,duration:chunk.duration,closed:false,close(){this.closed=true;}};frames.push(frame);this.options.output(frame);});}
+  async flush(){} close(){this.state='closed';}
+ }
+ Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(c){Object.assign(this,c);}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+ let player;const settle=()=>new Promise(resolve=>setImmediate(resolve));
+ try{
+  const file=fixture({large:false});
+  player=await createNativePlayer(file,{autoTick:false,onFrames(a,b,options){rotations.push(options.stabilization);}});
+  await settle();player.advance(0);player.play();
+  for(let now=0;now<=200;now+=40){await settle();player.advance(now);}
+  assert.ok(rotations.length>=3);
+  assert.ok(rotations.every(q=>Array.isArray(q)&&q.length===4&&Math.abs(q[0]-1)<1e-6),'drifted frames retain stabilization');
+ }finally{player?.close();assert.ok(frames.every(frame=>frame.closed));Object.assign(globalThis,saved);}
+});
