@@ -34,19 +34,23 @@ export function createSampleReader(file,windowBytes=READ_AHEAD_BYTES){
 // Short clips can cost more to read than to decode. Stage a single bounded
 // local copy before supplying either decoder; long recordings remain streamed.
 export const SMALL_FILE_PRELOAD_BYTES=64*1024*1024;
+const checkAbort=signal=>{if(signal?.aborted)throw new DOMException('Local video preparation was canceled.','AbortError');};
 export function createMovieInput(file,tracks=[]){
  if(file.size>SMALL_FILE_PRELOAD_BYTES){
   const input=createChunkedInput(file,{tracks});
   let preparation=null;
   // One-byte demands warm the first 64 MiB of video, one chunk at a time. No
-  // sample-table lookahead is requested until the movie is promoted.
-  async function warm(){
+  // sample-table lookahead is requested until the movie is promoted. A canceled
+  // preparation lets its running read settle, then stops: the rest would compete
+  // with the clip that was opened instead.
+  async function warm(signal){
    const first=tracks[0]?.samples[0]?.offset||0,start=first-first%LARGE_FILE_CHUNK_BYTES,end=Math.min(file.size,start+SMALL_FILE_PRELOAD_BYTES);
-   for(let offset=first;offset<end;offset+=LARGE_FILE_CHUNK_BYTES-offset%LARGE_FILE_CHUNK_BYTES)await input.read({offset,size:1},0,0,false);
+   for(let offset=first;offset<end;offset+=LARGE_FILE_CHUNK_BYTES-offset%LARGE_FILE_CHUNK_BYTES){checkAbort(signal);await input.read({offset,size:1},0,0,false);}
+   checkAbort(signal);
   }
-  function prepare(){
+  function prepare(signal){
    if(preparation)return preparation;
-   const job=warm().then(()=>{if(preparation===job)preparation=null;},error=>{if(preparation===job)preparation=null;throw error;});
+   const job=warm(signal).then(()=>{if(preparation===job)preparation=null;},error=>{if(preparation===job)preparation=null;throw error;});
    return preparation=job;
   }
   return {prepare,read:(...args)=>input.read(...args),cancelTrack:input.cancelTrack,reset(){preparation=null;input.reset();},close(){preparation=null;input.close();},getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};

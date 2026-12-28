@@ -7,12 +7,12 @@ const OUTPUT_BUFFER=6, MAX_IN_FLIGHT=24, DECODE_QUEUE=4, START_BUFFER=3;
 export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=()=>{},autoTick=true,preparedMovie=null,initialTime=0,startedAt=performance.now()}){
  if(!globalThis.isSecureContext||!globalThis.VideoDecoder){preparedMovie?.close();throw new Error('Native MAX playback needs WebCodecs in a secure context (HTTPS or localhost).');}
  // Where opening and starting a clip spend their time, for the diagnostics report.
- // The first four count from choosing the clip, the last two from the latest Play.
+ // The first four count from choosing the clip, the last two from the latest Play
+ // and stay empty until it gets that far.
  const startup={prepared:!!preparedMovie,metadataMilliseconds:null,decodersReadyMilliseconds:null,firstReadMilliseconds:null,firstPictureMilliseconds:null,audioStartMilliseconds:null,playStartMilliseconds:null};
  const movie=preparedMovie||await demuxNative(file);startup.metadataMilliseconds=performance.now()-startedAt;
  const configs=movie.tracks.map(t=>({...t.config,hardwareAcceleration:'prefer-hardware',optimizeForLatency:true}));
  try{for(const config of configs){const result=await VideoDecoder.isConfigSupported(config);if(!result.supported)throw new Error(`This device cannot decode ${config.codec} at ${config.codedWidth} × ${config.codedHeight} through WebCodecs. Try a browser/OS with hardware HEVC support.`);}}catch(error){movie.close();throw error;}
- startup.decodersReadyMilliseconds=performance.now()-startedAt;
  let audio=null,stabilization=null,playRequest=0,initializing=true,playAt=null;
  let generation=0,closed=false,playing=false,buffering=false,ended=false,currentTime=0,target=0,mediaClock=0,lastTick=null,streams=[],shown=[],shownEnd=0,raf=0,failed=false;
  const stats={presentedPairs:0,droppedPairs:0,unpairedFrames:0,bufferingEvents:0,seeks:0,uploadMilliseconds:0,maxUploadMilliseconds:0,animationTicks:0,maxAnimationGapMilliseconds:0};
@@ -56,6 +56,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    streams.push(s);s.decoder.configure(configs[trackIndex]);
    s.decoder.ondequeue=()=>pump(s,g);
   }} catch(error){fail(error);throw error;}
+  startup.decodersReadyMilliseconds??=performance.now()-startedAt;
   streams.forEach(s=>pump(s,g));notify();
  }
  function setBuffering(value){if(buffering===value)return;buffering=value;if(value){stats.bufferingEvents++;if(audio?.available){const pauseAt=Math.max(mediaClock,audio.clock());mediaClock=pauseAt;audio.pause(pauseAt);}else audio?.pause(mediaClock);}notify();}
@@ -117,7 +118,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
  // The renderer can drive this from its active window/XR loop instead.
  return {advance:tick,duration:movie.duration,get currentTime(){return Math.min(movie.duration,Math.max(target,playing&&!buffering&&audio.available?audio.clock():mediaClock));},get playing(){return playing;},get audioState(){return audio.state;},play(options){
   if(closed||failed||playing)return;
-  playAt=performance.now();
+  playAt=performance.now();startup.audioStartMilliseconds=startup.playStartMilliseconds=null;
   const begin=()=>{if(ended||currentTime>=movie.duration)seek(0);mediaClock=Math.max(target,currentTime);lastTick=null;playing=true;setBuffering(true);notify();};
   if(!audio.available){begin();return;}
   const request=++playRequest;
@@ -133,7 +134,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
     catch(error){if(request===playRequest&&audio.available&&audio.hasContext)throw error;}
     if(request!==playRequest||closed||failed)return;
    }while(audio.available&&!audio.hasContext);
-   startup.audioStartMilliseconds=performance.now()-playAt;
+   if(audio.available)startup.audioStartMilliseconds=performance.now()-playAt;
    begin();
   })();
  },pause(){if(closed||failed)return;playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,

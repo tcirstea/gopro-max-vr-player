@@ -104,14 +104,18 @@ function schedulePreviews(){
    let thumbnail=null;try{thumbnail=await createPlaylistThumbnail(item.file,{signal,generate:preferences.generateThumbnails,metadata:item});}catch{}
    if(!preferences.generateThumbnails||signal.aborted||epoch!==playlistEpoch)break;
    item.thumbnail=thumbnail;item.thumbnailSource=thumbnail?.thumbnailSource||(thumbnail?'Generated frame':null);item.thumbnailDone=true;playlistVersion++;playlistBrowser.render();
-  }}finally{previewRunning=false;previewAbort=null;if(signal.aborted&&!mediaOpening&&!isPlaying())schedulePreviews();}
+  }}finally{
+   previewRunning=false;previewAbort=null;
+   // Metadata can arrive for an item this pass had already skipped, and an aborted pass leaves items behind.
+   if(playlist.some(item=>item.metadataDone&&!item.thumbnailDone))schedulePreviews();
+  }
  })();
 }
 async function enrichPlaylist(epoch){
  // Two readers at a time: each clip needs a few small reads that mostly wait on the disk.
- const items=playlist.slice(),startedAt=window.performance?.now();let next=0;playlistTiming=null;
- async function reader(){while(next<items.length){
-  const item=items[next++];
+ const items=playlist.slice(),startedAt=window.performance?.now();let read=0;playlistTiming=null;
+ async function reader(){while(read<items.length){
+  const item=items[read++];
   try{Object.assign(item,await readPlaylistMetadata(item.file));}catch{}
   if(epoch!==playlistEpoch)return;
   item.metadataDone=true;playlistVersion++;
@@ -155,17 +159,18 @@ function syncPlaylist(){
 }
 function setPlaylist(files){
  if(graphicsLost||!files.length)return;
+ const startedAt=window.performance?.now();
  revealControls();cancelRelativeSeek();stopPreview();playlistEpoch++;playlistVersion++;playlist=createPlaylistEntries(files,playlistEpoch);playlistIndex=-1;
  playlist=sortPlaylistEntries(playlist,playlistSort,playlistDescending);
- const opened=selectClip(0,false);enrichPlaylist(playlistEpoch);return opened;
+ const opened=selectClip(0,false,false,null,startedAt);enrichPlaylist(playlistEpoch);return opened;
 }
-function selectClip(index,autoplay=playIntent(),automatic=false,seekOptions=null){
+function selectClip(index,autoplay=playIntent(),automatic=false,seekOptions=null,startedAt=window.performance?.now()){
  if(!Number.isInteger(index)||index<0||index>=playlist.length)return;
  if(!seekOptions)cancelRelativeSeek();transportRevision++;
  // However this clip was reached, use its input if it is already prepared. take() drops any other.
  const item=playlist[index],prepared=nextClipPreload.take(item.id,item.file);
  playlistIndex=index;playWhenReady=!!autoplay;syncPlaylist();
- return openFile(item.file,{prepared,preserveFrame:automatic||!!seekOptions,...seekOptions});
+ return openFile(item.file,{prepared,startedAt,preserveFrame:automatic||!!seekOptions,...seekOptions});
 }
 function advancePlaylist(current){
  // Run outside a decoder callback: closing its player synchronously would
@@ -265,11 +270,10 @@ $('canvas').addEventListener('xrpanelaction',event=>{
 const hasHEVC=video.canPlayType('video/mp4; codecs="hvc1.1.6.L153.B0"');
 $('capabilities').textContent=`This browser: WebGL ${renderer?'available':'unavailable'} · WebCodecs ${'VideoDecoder' in window?'available':'unavailable'} · HEVC media hint: ${hasHEVC||'not reported'}. These hints do not validate native MAX playback.`;
 function clearMedia({preserveFrame=false}={}){nativeTime=0;nativeAdvancing=false;nativePlayer?.close();nativePlayer=null;$('diagnostics-panel').hidden=true;playbackStatus('');$('play').textContent=relativeSeek?.playing?'Pause':'Play';$('muted').disabled=false;syncAudioPreferences();video.pause();video.removeAttribute('src');video.load();if(objectURL)URL.revokeObjectURL(objectURL);objectURL=null;pendingFile=null;$('play').disabled=!relativeSeek;$('seek').disabled=true;$('seek').value=0;$('time').textContent='0:00 / 0:00';if(!preserveFrame){renderer?.setSource(demoPanorama());$('source').textContent='DEMO PANORAMA';$('view-title').textContent='Take a look around';syncViewHelp();}}
-async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null,onReady=null,onBrowserPending=null}={}){
+async function openFile(file,{prepared=null,startedAt=window.performance?.now(),preserveFrame=false,initialTime=null,onReady=null,onBrowserPending=null}={}){
  if(graphicsLost){prepared?.close();onReady?.(false);return;}
  completeMediaReady(false);mediaStartTime=initialTime;mediaReadyCallback=onReady;
  nextClipPreload.cancel();preloadResumeAfter=null;latestPlayback=null;stopPreview();mediaOpening=true;pendingPlayback=0;const current=++generation;let ended=false;clearMedia({preserveFrame});$('filename').textContent=file.name;$('metadata').textContent='';status('Inspecting local container metadata…');
- const startedAt=window.performance?.now();
  try{const info=prepared?.info||await inspectFile(file,{allowBrowser:true});if(current!==generation)return;
  $('metadata').textContent=info.browserFallback?`${(file.size/1024/1024).toFixed(1)} MiB · Container and codecs checked by the browser.`:`${(file.size/1024/1024).toFixed(1)} MiB · Container brand: ${info.brand||'unknown'}\n`+info.tracks.map((t,i)=>`Track ${i+1}: ${t.type} / ${t.codec}${t.width?` / ${t.width} × ${t.height}`:''}`).join('\n');
  if(info.nativeCandidate){

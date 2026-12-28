@@ -379,3 +379,14 @@ test('a sample larger than two chunks is assembled within the budget',{timeout:3
   await assert.rejects(input.read({offset:10,size:80},0),/safety limit/);
  }finally{input.close();}
 });
+
+test('a future sample spanning several chunks never pushes lookahead past its limit',async()=>{
+ // Seven single-chunk samples follow the first one, then one sample across six chunks.
+ const samples=[...Array.from({length:8},(_,i)=>({offset:i*16,size:8})),{offset:8*16,size:6*16}];
+ const file=source(1024),input=createChunkedInput(file,{chunkBytes:16,maxChunks:32,lookaheadChunks:8,tracks:[{samples}]});
+ try{
+  await input.read(samples[0],0,0);for(let i=0;i<30;i++)await tick();
+  assert.deepEqual(file.calls.map(([start])=>start/16),[0,1,2,3,4,5,6,7,8],'the current chunk and eight more');
+  assert.deepEqual(await input.read(samples[8],0,8),bytes(128,96));bounded(input,16,32);
+ }finally{input.close();}
+});

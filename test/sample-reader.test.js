@@ -141,3 +141,17 @@ test('concurrent large-file prepare calls share each read and retry after failur
   assert.equal(input.getInputState().preparing,false);
  }finally{input.close();}
 });
+
+test('canceling a standby preparation lets the running read settle and starts no other',async()=>{
+ const pending=[],starts=[],size=SMALL_FILE_PRELOAD_BYTES*2,tracks=[{samples:[{offset:8,size:4}]}];
+ const input=createMovieInput({size,slice(a,b){starts.push(a);return {arrayBuffer:()=>new Promise(resolve=>pending.push(()=>resolve(new ArrayBuffer(b-a))))};}},tracks);
+ const settle=()=>new Promise(r=>setImmediate(r)),abort=new AbortController();
+ try{
+  let outcome=null;const job=input.prepare(abort.signal).then(()=>'ready',error=>error.name).then(value=>outcome=value);
+  await settle();pending.shift()();await settle();assert.deepEqual(starts,[0,LARGE_FILE_CHUNK_BYTES]);
+  abort.abort();await settle();assert.equal(outcome,null,'the preload slot stays taken while its read is running');
+  pending.shift()();await job;await settle();
+  assert.equal(outcome,'AbortError');assert.equal(starts.length,2);assert.equal(input.getReadDiagnostics()[0].activeReads,0);
+  await assert.rejects(input.prepare(abort.signal),{name:'AbortError'});assert.equal(starts.length,2);
+ }finally{input.close();}
+});

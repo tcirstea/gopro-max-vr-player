@@ -451,6 +451,18 @@ Method: Chrome 159 on Linux, headless, eight synthetic sparse `.360` files of 2.
 | 12 MB/s | 11820 to 992 | 11370 to 2089 |
 
 - Twenty seconds of playback after a switch had no pauses at 90 MB/s in stereo and spatial mode. At 12 MB/s there was one brief pause, where 9bf9c6b had none after its 11-second start.
+- These files keep one second of each track together, so one 8 MiB chunk is enough for the first picture. With four seconds of each track together, several are needed: at 90 MB/s, 1884 to 686 from the file picker and 1669 to 653 on a switch (medians of 3 runs).
 - Chunks of 4, 8 and 16 MiB were compared; 8 MiB was as fast as 4 MiB on fast storage.
 - New tests cover lookahead depth and order, demand priority, eviction, large samples, single metadata reads, preview and metadata scheduling, reuse of a prepared clip, and start-up timings.
 - **Not tested:** macOS, real HEVC or AAC decoding, real GPU uploads, real audio devices, a headset, other browsers.
+
+### Follow-up after dot's review of e78bf4f
+
+Each problem was reproduced with a test that failed on e78bf4f:
+
+- A canceled next-clip preparation went on to read its remaining chunks, up to 56 MiB. It now lets the running read settle and stops.
+- With two metadata readers, a clip whose metadata arrived after a preview pass had skipped it could stay without a preview.
+- A future sample across several chunks could push one track's lookahead past 64 MiB. The 256 MiB limit always held.
+- Start-up timings missed closing the previous clip, updating the playlist and configuring the decoders, and a pending or failed Play showed the timings of an earlier one.
+
+`npm test`: 616/616. The Chrome timings were repeated on the final code (3 runs) for every speed except 12 MB/s and stayed within 50 ms of the table. Twenty seconds of playback at 90 MB/s had no pauses in stereo and spatial mode. The limits listed above still apply.

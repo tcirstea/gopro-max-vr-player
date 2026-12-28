@@ -263,3 +263,24 @@ test('playlist metadata is read two clips at a time and leaves the dropdown alon
   await h.context.selectClip(2, false); await flush(); assert.equal(rebuilds, built, 'metadata and selection keep the same options');
   h.context.sortPlaylist('size'); assert.equal(rebuilds, built + 1); assert.equal(select.children[0].textContent, '5. 4.360');
 });
+
+test('a clip whose metadata arrives while a later preview is running still gets its own preview', async () => {
+  const many = ['a', 'b', 'c'].map(name => ({name: `${name}.360`, size: 1})), metadata = many.map(deferred), previews = many.map(deferred);
+  const h = setup({metadata: file => metadata[many.indexOf(file)].promise, thumbnail: file => previews[many.indexOf(file)].promise});
+  await h.context.setPlaylist(many);
+  metadata[0].resolve({}); await flush(); metadata[2].resolve({}); await flush();
+  h.players[0].options.onState({playing: false, buffering: false, preparing: false, currentTime: 0, duration: 10}); await flush();
+  previews[0].resolve({id: 'a'}); await flush();
+  assert.deepEqual(h.previews.map(({file}) => file.name), ['a.360', 'c.360'], 'b has no metadata yet');
+  metadata[1].resolve({}); await flush(); previews[2].resolve({id: 'c'}); await flush();
+  assert.deepEqual(h.previews.map(({file}) => file.name), ['a.360', 'c.360', 'b.360']);
+  previews[1].resolve(null); await flush();
+  assert.ok(h.state().items.every(item => item.thumbnailDone)); assert.equal(h.previews.length, 3, 'an unsupported preview is not retried');
+});
+test('opening time counts from the choice, before the old clip is closed and the playlist is updated', async () => {
+  const h = setup(); let clock = 0; h.context.window.performance = {now: () => clock};
+  const select = h.el('playlist-select'), video = h.el('video'), replace = select.replaceChildren;
+  select.replaceChildren = (...children) => { clock += 100; replace.apply(select, children); }; video.load = () => { clock += 1000; };
+  await h.context.setPlaylist(files); await flush(); assert.equal(h.players[0].options.startedAt, 0); assert.ok(clock >= 1100);
+  const chosen = clock; await h.context.selectClip(1, false); assert.equal(h.players[1].options.startedAt, chosen); assert.ok(clock > chosen);
+});

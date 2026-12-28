@@ -1,7 +1,8 @@
 // Shared compressed-input cache. The budget includes reads still in flight:
 // Blob.arrayBuffer() cannot be aborted, even when a seek cancels its consumer.
-// Nothing can be shown until a whole chunk has arrived, so its size sets how long
-// a clip takes to open. Lookahead, not chunk size, protects playback from stalls.
+// Nothing can be shown until every chunk that holds the first samples has arrived:
+// one, or a few when the tracks or telemetry lie apart. So chunk size sets how long a
+// clip takes to open. Lookahead, not chunk size, protects playback from stalls.
 export const LARGE_FILE_CHUNK_BYTES=8*1024*1024;
 export const LARGE_FILE_CACHE_CHUNKS=32;
 const MAX_SAMPLE_BYTES=32*1024*1024;
@@ -126,7 +127,7 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
   for(let index=sampleIndex+1;index<samples.length&&next.length<lookaheadChunks;index++){
    const {offset,size}=samples[index],first=Math.floor(offset/chunkBytes),last=Math.floor((offset+size-1)/chunkBytes);
    if(first===seen&&last===seen)continue;
-   for(let key=first;key<=last;key++)if(!keys.includes(key)&&!next.includes(key)){next.push(key);if(nextIndex===samples.length)nextIndex=index;}
+   for(let key=first;key<=last&&next.length<lookaheadChunks;key++)if(!keys.includes(key)&&!next.includes(key)){next.push(key);if(nextIndex===samples.length)nextIndex=index;}
    seen=last;
   }
   ahead[trackIndex]=next;hints[trackIndex]={signature,index:sampleIndex,nextIndex,keys:next};
