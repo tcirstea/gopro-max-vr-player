@@ -5,6 +5,10 @@ const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-7,`${a} != ${b}`);
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function track({kind='pcm-s32le',mode=kind==='aac'?'stereo':'ambisonic',count=200,duration=count*.01,start=0,inputIndex=2}={}){return {kind,mode,inputIndex,channels:kind==='aac'?2:4,sampleRate:48000,duration,spatial:kind==='aac'?null:{order:1},config:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2},samples:Array.from({length:count},(_,i)=>({offset:i*7680,size:kind==='aac'?4:7680,timestamp:Math.round((start+i*.01)*1e6),duration:10000,frames:480,key:true}))};}
 function movie(tracks=[track()],duration=2){const reads=[];return {audioTracks:tracks,duration,reads,async read(s,t,i){reads.push([t,i]);return new Uint8Array(s.size);}};}
+// Real packet tables: whole-frame packets whose times are rounded to microseconds.
+function packed({rate=48000,chunk=4096,seconds=3,...rest}={}){const count=Math.ceil(seconds*rate/chunk),at=i=>Math.round(i*chunk/rate*1e6);return {...track({count}),sampleRate:rate,duration:count*chunk/rate,samples:Array.from({length:count},(_,i)=>({offset:0,size:chunk*16,frames:chunk,timestamp:at(i),duration:at(i+1)-at(i),key:true})),...rest};}
+// Output frames a browser renders for one slice: ceil(start) up to ceil(end).
+const frames=(s,rate=48000)=>Math.ceil((s.when+s.duration)*rate-1e-6)-Math.ceil(s.when*rate-1e-6);
 async function harness(run,{supported=true,hold=false,configureError=false}={}){
  const keys=['AudioContext','webkitAudioContext','AudioDecoder','EncodedAudioChunk'],saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),contexts=[],decoders=[],data=[];
  const param=()=>({value:0,setValueAtTime(value){this.value=value;}});
@@ -22,8 +26,28 @@ test('timestamp scheduling is bounded by available video and master clock freeze
  c.advance(.06);near(a.clock(),.04);c.advance(10);near(a.clock(),.08);a.schedule(a.clock(),.2);near(a.clock(),.08);assert.equal(a.getDiagnostics().underruns,1);assert.ok(c.sources.at(-1).when>=10.02);c.advance(10.04);near(a.clock(),.1);
 }));
 test('pause/resume reschedules exact retained buffer offset without replaying prior audio',async()=>harness(async({create,contexts})=>{
- const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.045);near(a.pause(),.025);assert.ok(c.sources.every(s=>s.stopped||s.ended));const before=c.sources.length;c.advance(2);near(a.clock(),.025);a.schedule(.025,.1);const first=c.sources[before];near(first.offset,.005);near(first.when,2.02);near(first.duration,.005);
+ const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.045);near(a.pause(),.025);assert.ok(c.sources.every(s=>s.stopped||s.ended));const before=c.sources.length;c.advance(2);near(a.clock(),.025);a.schedule(.025,.1);const first=c.sources[before];near(first.offset,.005);near(first.when,2.02);assert.equal(frames(first),240);
 }));
+test('consecutive slices cover every output frame and every media frame exactly once',async()=>{for(const rate of [48000,44100])for(const from of [0,1.23456])await harness(async({create,contexts})=>{
+ const a=await create(movie([packed({rate})],3));a.seek(from);await a.unlock();await settle();const c=contexts[0];c.advance(173*128/rate);let ticks=0;
+ // 60 Hz ticks against 29.97 fps video, so slice edges fall anywhere inside packets.
+ for(;ticks<200&&a.clock()<2.9;ticks++){const at=a.clock();a.schedule(at,Math.round((Math.floor(at*30000/1001)+5)*1001/30000*1e6)/1e6);await settle();c.advance(c.currentTime+Math.round(rate/60/128)*128/rate);}
+ const s=c.sources;assert.ok(s.length>100);assert.equal(a.getDiagnostics().underruns,0);
+ const packet=x=>c.buffers.indexOf(x.buffer)*4096,media=x=>packet(x)+Math.round(x.offset*rate);
+ for(let i=1;i<s.length;i++){
+  const [p,n]=[s[i-1],s[i]],start=n.when*rate,end=(p.when+p.duration)*rate;
+  assert.ok(Math.abs(start-Math.round(start))<1e-4,`slice ${i} starts between frames at ${start}`);
+  assert.equal(Math.ceil(end),Math.round(start),`slice ${i} repeats or drops an output frame`);assert.equal(Math.round(end),Math.round(start));
+  assert.equal(media(n)-media(p),Math.round(start)-Math.round(p.when*rate),`slice ${i} jumps in the media`);
+ }
+});});
+test('the clock reaches the exact end of a 29.97 fps clip when its audio is longer',async()=>{for(const count of [59,60,61,62,63])await harness(async({create,contexts})=>{
+ const duration=count*1001/30000,a=await create(movie([packed()],duration));await a.unlock();await settle();const c=contexts[0];
+ for(let i=0;i<200&&a.clock()<duration-.000002;i++){a.schedule(a.clock(),duration);await settle();c.advance(c.currentTime+.016);}
+ // The player ends a clip only within 2 us of its duration; half a frame is 10 us.
+ assert.ok(Math.abs(a.clock()-duration)<.000002,`${count} frames: stopped at ${a.clock()} of ${duration}`);
+ assert.ok(c.sources.every(s=>(s.when+s.duration-.02)*48000<=Math.round(duration*48000)));
+});});
 test('mute and unmute change output gain without changing the media clock',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.07);const before=a.clock();a.setMuted(false);assert.equal(a.state.muted,false);near(a.clock(),before);a.setMuted(true);near(a.clock(),before);assert.equal(c.nodes[0].gain.value,0);
 }));

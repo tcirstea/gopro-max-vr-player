@@ -1,5 +1,8 @@
 import {createSpatialAudio} from './spatial-audio.js';
 const DECODE_AHEAD=1, MAX_PENDING=24, SCHEDULE_AHEAD=.15, START_DELAY=.02;
+// Browsers round a slice's end up, or to the nearest frame. A quarter frame early
+// yields exactly the intended frames either way; a rounding error late adds one.
+const EARLY_STOP=.25;
 export function pcm32ToPlanes(bytes,channels,frames){
  if(bytes.byteLength!==channels*frames*4)throw new Error('Truncated PCM audio.');
  const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),planes=Array.from({length:channels},()=>new Float32Array(frames));
@@ -76,17 +79,25 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   if(limit<=time+.000001)return;
   // If a throttled/background tab drained the scheduled horizon, re-anchor at
   // its exact end rather than racing to wall time or replaying past audio.
-  if(!anchor||context.currentTime>anchor.context+(scheduledEnd-anchor.media)+.0001){if(anchor)stats.underruns++;stop();anchor={media:time,context:context.currentTime+START_DELAY};scheduledEnd=time;}
-  let cursor=scheduledEnd;
+  const rate=selected.sampleRate,frame=seconds=>Math.round(seconds*rate);
+  if(!anchor||context.currentTime>anchor.context+(scheduledEnd-anchor.media)+.0001){if(anchor)stats.underruns++;stop();anchor={media:time,context:frame(context.currentTime+START_DELAY)/rate};scheduledEnd=time;}
+  // Cut slices on whole frames, never on seconds: packet times are rounded to
+  // microseconds, and a slice edge off the frame grid makes the browser repeat
+  // or drop one sample there, which is an audible click at every edge.
+  const base=frame(anchor.context)-frame(anchor.media),last=Math.min(frame(limit),frame(selected.duration));
+  let next=frame(scheduledEnd);
   for(const item of queue){
-   const start=Math.max(cursor,item.start),end=Math.min(limit,item.end,selected.duration);if(end<=start)continue;
+   const first=frame(item.start),from=Math.max(next,first),to=Math.min(last,first+item.buffer.length);if(to<=from)continue;
    const source=context.createBufferSource();source.buffer=item.buffer;source.connect(spatial?.input||gain);sources.add(source);
    source.onended=()=>{source.disconnect();sources.delete(source);};
-   source.start(anchor.context+start-anchor.media,start-item.start,end-start);stats.scheduledBuffers++;cursor=end;
-   if(cursor>=limit-.000001)break;
+   source.start((base+from)/rate,(from-first)/rate,(to-from-EARLY_STOP)/rate);stats.scheduledBuffers++;next=to;
+   if(next>=last)break;
   }
+  // Reaching limit's frame reaches limit. Stopping up to half a frame short
+  // would leave the clock just before the end of the clip, which then never ends.
+  let cursor=next>=frame(limit)?limit:next/rate;
   // Audio-free head/tail intervals are real timeline silence, not stalls.
-  if(cursor>=selected.duration-.000025||time<Math.max(0,selected.samples[0]?.timestamp/1e6||0))cursor=limit;
+  if(next>=frame(selected.duration)||time<Math.max(0,selected.samples[0]?.timestamp/1e6||0))cursor=limit;
   scheduledEnd=Math.max(scheduledEnd,cursor);
  }
  return {
