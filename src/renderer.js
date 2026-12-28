@@ -307,16 +307,27 @@ export function createRenderer(canvas) {
     }
   };
   const vr=document.getElementById('vr');if(vr){
-    let supported=true;
-    navigator.xr?.isSessionSupported('immersive-vr').then(ok=>{supported=ok;vr.disabled=!ok||!!xrTransition;vr.title=ok?'Enter immersive headset view':'No immersive VR device detected';}).catch(()=>{});
+    let supported=true,busy=false,checks=0;
+    // During a session this is the Exit VR button: never disable it for lack of support.
+    const syncButton=()=>{vr.textContent=session?'Exit VR':'Enter VR';vr.disabled=busy||(!supported&&!session);};
+    async function checkSupport(){
+      const check=++checks;
+      try{
+        const ok=await navigator.xr.isSessionSupported('immersive-vr');
+        if(check!==checks)return;
+        supported=ok;vr.title=ok?'Enter immersive headset view':'No immersive VR device detected';syncButton();
+      }catch{/* Keep the last known answer; entering VR reports its own errors. */}
+    }
+    // A headset can connect after the page loads, for example when Quest Link starts.
+    if(navigator.xr){checkSupport();navigator.xr.addEventListener?.('devicechange',checkSupport);}
     vr.addEventListener('click',async()=>{
       if(xrTransition)return;
-      vr.disabled=true;
+      busy=true;syncButton();
       try{await api.enterVR();}
       catch(error){canvas.dispatchEvent(new CustomEvent('xrerror',{detail:error.message}));}
-      finally{vr.textContent=session?'Exit VR':'Enter VR';vr.disabled=!supported;}
+      finally{busy=false;syncButton();}
     });
-    canvas.addEventListener('vrend',()=>vr.textContent='Enter VR');
+    canvas.addEventListener('vrend',syncButton);
   }
   return api;
 }

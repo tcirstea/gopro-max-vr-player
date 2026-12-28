@@ -2,7 +2,7 @@ import {createRenderer} from '../renderer.js?v=planar1';
 import {createPlaybackDiagnostics,downloadPlaybackDiagnostics} from './playback-diagnostics.mjs';
 
 const $ = id => document.getElementById(id);
-const canvas = $('view'), vr = $('vr'), play = $('play'), size = $('size');
+const canvas = $('view'), play = $('play'), size = $('size');
 const isolated = globalThis.crossOriginIsolated === true;
 const threads = $('threads'), multicore = $('multicore');
 const shader = $('shader'), mirror = $('mirror'), download = $('diagnostics');
@@ -227,8 +227,6 @@ try {
   canvas.addEventListener('xrpanelaction', ({detail}) => { if (detail.action === 'play') toggle(); });
   canvas.addEventListener('xrerror', ({detail}) => note(detail));
   canvas.addEventListener('rendererror', ({detail}) => fail(detail));
-  vr.disabled = true;
-  if (navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok => {vr.disabled = !ok;}).catch(() => {});
   document.addEventListener('keydown', e => {
     if (e.code === 'Space' && (e.target === canvas || e.target === document.body)) {
       e.preventDefault();
