@@ -388,12 +388,26 @@ test('panel and caption are not drawn mirrored from behind, and browsing does no
  assert.equal(uploads,browsingUploads);
 });
 
-test('auto-hide timer resets elapsed time when paused or buffering before resuming',()=>{
- const timer=createPanelTimer();
- for(let t=0;t<=1900;t+=100)assert.equal(timer.update(t,true),false);
- assert.equal(timer.update(2000,false),false);
- for(let t=2100;t<4000;t+=100)assert.equal(timer.update(t,true),false);
- assert.equal(timer.update(4000,true),true);
+test('VR panel accumulates two seconds of active playback across repeated buffering',t=>{
+ const h=harness(t);h.state.playing=true;
+ // Each tick is 16 ms. Buffer every other tick to simulate a slow decoder.
+ for(let i=0;i<124;i++){
+  h.state.advancing=true;h.tick();
+  h.state.advancing=false;h.tick();
+ }
+ assert.equal(panelVisible(h),true,'buffering time does not count');
+ h.state.advancing=true;h.tick();
+ assert.equal(panelVisible(h),false,'buffering does not restart the timer');
+});
+
+test('pausing gives the VR panel a fresh two seconds after playback resumes',t=>{
+ const h=harness(t);h.state.playing=h.state.advancing=true;
+ for(let i=0;i<124;i++)h.tick();
+ h.state.playing=h.state.advancing=false;h.tick();
+ h.state.playing=h.state.advancing=true;
+ for(let i=0;i<124;i++)h.tick();
+ assert.equal(panelVisible(h),true);
+ h.tick();assert.equal(panelVisible(h),false);
 });
 
 test('pending reveal clears when getPose returns null without wedging other hand or popping up later',t=>{

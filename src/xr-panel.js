@@ -69,7 +69,12 @@ export function playlistTarget(hit,layout){
 }
 export function createPanelTimer(){
  let elapsed=0,last=null;
- return {reset(){elapsed=0;last=null;},update(time,playing,interacting=false){const dt=last===null?0:Math.max(0,Math.min(250,time-last));last=time;if(interacting||!playing)elapsed=0;else elapsed+=dt;return elapsed>=2000;}};
+ return {reset(){elapsed=0;last=null;},update(time,advancing,restart=false){
+  const dt=last===null?0:Math.max(0,Math.min(250,time-last));last=time;
+  // Buffering freezes the countdown. A pause or interaction starts it over.
+  if(restart)elapsed=0;else if(advancing)elapsed+=dt;
+  return elapsed>=2000;
+ }};
 }
 export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
  let browsing=false,viewMode='list',page=0,lastLayout='';
@@ -191,7 +196,7 @@ export function createXRPanel(gl,{getState=()=>({}),onAction=()=>{}}={}){
      if(!visible)return;}
    }
   }
-  if(timer.update(time,!browsing&&!!(state.advancing??state.playing),!!capture||browsing)){reset();}
+  if(timer.update(time,state.advancing??state.playing,!!capture||browsing||!state.playing)){reset();}
  },
  draw(view){
   if(disposed||!visible||!panel)return;

@@ -425,3 +425,12 @@ After the review fixes, all 596 tests passed on Node 24.24.0. JavaScript syntax 
 - Additional tests covered a failed video blocking later playlist previews, recovery of suspended audio through desktop and VR controls, and malformed zero padding in static and timed metadata.
 
 The scheduling and direction tests do not measure device latency, audible clicks, or localization in a real headset. Browser and headset listening checks remain open.
+
+### PR #5 follow-up review (2026-12-28)
+
+All 598 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --check` passed.
+
+- Repeated buffering used to restart the VR panel timer indefinitely. Alternating playback and buffering now hides the panel after two seconds of active playback. A pause still resets the timer.
+- A simulated two-second device resume used to block Next. It now starts the new clip. A device that never resumes releases the pending request after five seconds and leaves Play available.
+- Rounding each slice start to a device frame shifted the resampling phase. The scheduler now keeps source-frame start times. Tests check consecutive output frames at 48 and 44.1 kHz in both directions, 11.025 to 96 kHz, and one-frame slices at 48 to 24 kHz.
+- Two original MAX recordings passed offline checks with simulated 48 and 44.1 kHz devices. All four channels before resampling matched FFmpeg through the shared endpoint. The modeled output intervals had no missing or repeated frames. This does not validate browser resampling quality or physical headset playback.

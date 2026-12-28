@@ -319,8 +319,8 @@ test('resumeContext resumes suspended context, notifies onChange, and swallows r
  a.close();let called=false;c.state='suspended';c.resume=()=>{called=true;return Promise.resolve();};
  a.resumeContext();assert.equal(called,false);
 }));
-test('a device-rate fallback schedules adjoining output frames while offsets stay in source frames',async()=>{
- for(const [rate,outputRate] of [[48000,44100],[44100,48000]])await harness(async({create,contexts})=>{
+test('a device-rate fallback preserves resampling phase and covers each output frame once',async()=>{
+ for(const [rate,outputRate] of [[48000,44100],[44100,48000],[11025,96000]])await harness(async({create,contexts})=>{
   const Base=globalThis.AudioContext;
   globalThis.AudioContext=class extends Base{
    constructor(options){if(options?.sampleRate)throw new RangeError('unsupported rate');super();this.sampleRate=outputRate;}
@@ -329,27 +329,32 @@ test('a device-rate fallback schedules adjoining output frames while offsets sta
   a.seek(seek);await a.unlock();await settle();
   const c=contexts[0];c.advance(173*128/outputRate);
   const first=Math.round(seek*rate),base=Math.round((c.currentTime+.02)*rate)-first;
-  for(let i=0;i<90;i++){
+  for(let i=0;i<150;i++){
    a.schedule(a.clock(),3);await settle();c.advance(c.currentTime+4*128/outputRate);
   }
   assert.ok(c.sources.length>90);near(c.sources[0].offset,first/rate);
-  let next=Math.round((base+first)*outputRate/rate);
+  const outputFrame=time=>Math.ceil(time*outputRate-1e-6);
+  let next=outputFrame((base+first)/rate),nextMedia=first;
   for(const s of c.sources){
    const media=c.buffers.indexOf(s.buffer)*4096+Math.round(s.offset*rate);
-   near(s.when*outputRate,next);
-   assert.equal(next,Math.round((base+media)*outputRate/rate));
+   // Each slice must have the same phase as one uninterrupted source.
+   assert.equal(media,nextMedia);
+   near(s.when*rate,base+media);
+   assert.equal(outputFrame(s.when),next);
    assert.ok(s.duration>0);
-   const end=(s.when+s.duration)*outputRate;
-   next=Math.round(end);assert.equal(Math.ceil(end),next);
+   nextMedia+=Math.round(s.duration*rate);
+   next=outputFrame(s.when+s.duration);
   }
-  assert.equal(next,Math.round((base+Math.round(a.getDiagnostics().scheduledEnd*rate))*outputRate/rate));
+  assert.equal(nextMedia,Math.round(a.getDiagnostics().scheduledEnd*rate));
+  assert.equal(next,outputFrame((base+nextMedia)/rate));
  });
 });
 test('a tiny media slice rounding to zero device frames schedules no invalid source',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];c.sampleRate=24000;
  a.schedule(0,1/48000);a.schedule(0,2/48000);a.schedule(0,3/48000);
- assert.equal(c.sources.length,2);assert.ok(c.sources.every(s=>s.duration>0));
- near(c.sources[1].offset,2/48000);near(c.sources[1].when,c.sources[0].when+1/24000);
+ assert.ok(c.sources.every(s=>s.duration>0));
+ assert.deepEqual(c.sources.map(s=>frames(s,c.sampleRate)),[1,0,1]);
+ for(const s of c.sources)near(s.when,.02+s.offset);
  assert.equal(a.available,true);
 }));
 test('extending playback with 3 ms still scheduled preserves the active source and clock',async()=>harness(async({create,contexts})=>{

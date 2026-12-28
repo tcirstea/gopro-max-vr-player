@@ -173,7 +173,12 @@ async function startPlayback(current,hint='',options){
  pendingPlayback=1;stopPreview();
  if(nativePlayer)$('play').textContent='Pause';
  try{if(nativePlayer)await (options?nativePlayer.play(options):nativePlayer.play());else await video.play();}
- catch(error){if(current===generation&&request===playRequest&&error.name!=='AbortError')problem(`Playback blocked: ${error.message}${hint}`);}
+ catch(error){
+  if(current===generation&&request===playRequest&&error.name!=='AbortError'){
+   const message=hint?String(error.message).replace(/\.$/,''):error.message;
+   problem(`Playback blocked: ${message}${hint}`);
+  }
+ }
  finally{
   if(current===generation&&request===playRequest){
    pendingPlayback=0;
@@ -184,7 +189,9 @@ async function startPlayback(current,hint='',options){
 }
 function resumeWhenReady(current){
  if(!playWhenReady||current!==generation)return;
- playWhenReady=false;return startPlayback(current,'. Press Play to continue.',{timeoutMs:1500});
+ // Next, playlist picks and cross-clip seeks can also open a fresh AudioContext.
+ // Allow a slow resume without waiting forever if autoplay is blocked.
+ playWhenReady=false;return startPlayback(current,'. Press Play to continue.',{timeoutMs:5000});
 }
 $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
 $('next').addEventListener('click',()=>selectClip(playlistIndex+1));

@@ -1,7 +1,7 @@
 import {createSpatialAudio,listenerOrientation} from './spatial-audio.js';
 const DECODE_AHEAD=1, MAX_PENDING=24, SCHEDULE_AHEAD=.15, START_DELAY=.02;
-// Browsers round a slice's end up, or to the nearest frame. A quarter frame early
-// yields exactly the intended frames either way; a rounding error late adds one.
+// At matching rates browsers round the end up or to the nearest frame.
+// Stopping a quarter frame early avoids an extra sample from floating-point error.
 const EARLY_STOP=.25;
 export function pcm32ToPlanes(bytes,channels,frames){
  if(bytes.byteLength!==channels*frames*4)throw new Error('Truncated PCM audio.');
@@ -161,19 +161,17 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   // microseconds, and a slice edge off the frame grid makes the browser repeat
   // or drop one sample there, which is an audible click at every edge.
   const base=frame(anchor.context)-frame(anchor.media),last=Math.min(frame(limit),frame(selected.duration));
-  // A fallback device may run at a different rate. Round absolute boundaries
-  // on its output grid so adjacent slices share an edge without accumulating
-  // rounding error. Buffer offsets still use the source sample rate.
+  // Keep the exact source time so resampling phase stays continuous across
+  // slices. With different integer rates an edge can be as little as 1/rate
+  // of an output frame past a tick. Trim only half that, in source frames.
   const outputRate=context.sampleRate||rate;
-  const outputFrame=i=>outputRate===rate?base+i:Math.round((base+i)*outputRate/rate);
+  const earlyStop=outputRate===rate?EARLY_STOP:.5/outputRate;
   let next=frame(scheduledEnd);
   for(const item of queue){
    const first=frame(item.start),from=Math.max(next,first),to=Math.min(last,first+item.buffer.length);if(to<=from)continue;
-   const start=outputFrame(from),end=outputFrame(to);next=to;
-   if(end<=start)continue;
    const source=context.createBufferSource();source.buffer=item.buffer;source.connect(spatial?.input||gain);sources.add(source);
    source.onended=()=>{source.disconnect();sources.delete(source);};
-   source.start(start/outputRate,(from-first)/rate,(end-start-EARLY_STOP)/outputRate);stats.scheduledBuffers++;
+   source.start((base+from)/rate,(from-first)/rate,(to-from-earlyStop)/rate);stats.scheduledBuffers++;next=to;
    if(next>=last)break;
   }
   // Everything before limit is now scheduled or known silence (readyEnd). Use

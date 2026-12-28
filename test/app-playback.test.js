@@ -1,4 +1,5 @@
 import {resolvePlaylistSeek} from '../src/playlist-seek.js';
+import {createNativeAudio} from '../src/native-audio.js';
 import {createNextClipPreloader,shouldPreloadNext} from '../src/next-clip-preload.js';
 import {installKeyboardControls} from '../src/keyboard-controls.js';
 import {createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS} from '../src/playlist-model.js';
@@ -330,7 +331,7 @@ test('error-recovery restore in runRelativeSeek ignores replan input and require
  assert.match(h.text('status'),/Kept the original position/);
  assert.equal(h.text('filename'),'one.mp4');assert.equal(h.video.currentTime,18);
 });
-test('native openFile clears mediaOpening before resumeWhenReady and passes timeoutMs only for auto-advance',async()=>{
+test('native openFile clears mediaOpening before resuming and leaves manual Play unbounded',async()=>{
  const calls=[];let release,openingDuringPlay;
  const h=setup({native:player=>{
   const origPlay=player.play.bind(player);
@@ -346,8 +347,40 @@ test('native openFile clears mediaOpening before resumeWhenReady and passes time
  release();await manual;
  const auto=h.context.selectClip(1,true);await settle();
  assert.equal(openingDuringPlay,false,'mediaOpening cleared before resumeWhenReady awaits play()');
- assert.equal(calls.at(-1)?.timeoutMs,1500,'auto-resume passes timeoutMs: 1500');
+ assert.equal(calls.at(-1)?.timeoutMs,5000,'clip changes have a five-second audio resume timeout');
  release();await auto;
+});
+test('Next tolerates a two-second audio resume but releases playback if the device stays blocked',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const saved=globalThis.AudioContext;
+ t.after(()=>{if(saved===undefined)delete globalThis.AudioContext;else globalThis.AudioContext=saved;});
+ let blocked=false;
+ globalThis.AudioContext=class{
+  state='suspended';
+  createGain(){return {gain:{},connect(){},disconnect(){}};}
+  resume(){return new Promise(resolve=>{if(!blocked)setTimeout(()=>{this.state='running';resolve();},2000);});}
+ };
+ const h=setup({native:player=>{
+  if(player.file===natives[0])return;
+  const play=player.play.bind(player);
+  player.play=async options=>{
+   const audio=await createNativeAudio({audioTracks:[{kind:'pcm-s32le',mode:'stereo',sampleRate:48000,samples:[]}]});
+   try{await audio.unlock(false,options);}finally{audio.close();}
+   return play();
+  };
+ }});
+ await h.context.setPlaylist(natives);await h.context.togglePlayback();
+ h.el('next').emit('click');await settle();
+ t.mock.timers.tick(1500);await settle();
+ assert.doesNotMatch(h.text('status'),/Playback blocked/);
+ t.mock.timers.tick(500);await settle();
+ assert.equal(h.players[1].playing,true);assert.equal(h.text('play'),'Pause');
+ assert.doesNotMatch(h.text('status'),/Playback blocked/);
+ blocked=true;h.el('next').emit('click');await settle();
+ t.mock.timers.tick(5000);await settle();
+ assert.equal(h.players[2].playing,false);assert.equal(h.text('play'),'Play');
+ assert.match(h.text('status'),/Playback blocked: .*Audio device did not resume\. Press Play to continue\./);
+ assert.equal(vm.runInContext('pendingPlayback',h.context),0);
 });
 test('suspended/interrupted AudioContext shows resume message and user controls invoke resumeAudio()',async()=>{
  let resumes=0;
