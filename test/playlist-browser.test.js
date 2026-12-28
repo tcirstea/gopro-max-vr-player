@@ -13,7 +13,10 @@ function harness(count=15){
   replaceChildren(...nodes){this.children=nodes;}
   focus(options){document.activeElement=this;this.focusOptions=options;}
   scrollIntoView(options){this.scrollOptions=options;this.scrollCalls=(this.scrollCalls||0)+1;}
-  getContext(){this.draws??=[];this.labels??=[];return {fillRect(){},fillText:(...args)=>this.labels.push(args),drawImage:(...args)=>this.draws.push(args)};}
+  // Assigning a canvas dimension clears its bitmap.
+  set width(value){this.w=value;this.draws=[];this.labels=[];}
+  get width(){return this.w;}
+  getContext(){return {fillRect(){},fillText:(...args)=>this.labels.push(args),drawImage:(...args)=>this.draws.push(args)};}
   showModal(){this.open=true;}
   close(){this.open=false;}
   getBoundingClientRect(){return this.bounds||{left:10,right:100,top:10,bottom:100};}
@@ -40,7 +43,7 @@ test('desktop playlist pages, toggles grid, sorts real state and keeps filenames
 });
 test('close and reopen, thumbnail repaint focus, shrinking queue and backdrop dismissal are safe',()=>{
  const h=harness();h.browser.open();const selected=h.el('playlist-items').children[1];selected.focus();
- h.state.version++;h.browser.render();assert.equal(h.document.activeElement.dataset.clipId,'1:1');
+ h.state.version++;h.browser.render();assert.equal(h.document.activeElement,selected);assert.equal(h.el('playlist-items').children[1],selected);
  h.el('playlist-page-next').click();h.state.items=createPlaylistEntries([{name:'new.mp4',size:1}],2);h.state.version++;h.browser.render();assert.equal(h.el('playlist-page').textContent,'1 videos · Page 1 / 1');assert.equal(h.el('playlist-items').children.length,1);
  h.el('playlist-close').click();h.browser.open();assert.equal(h.el('playlist-window').open,true);
  h.el('playlist-window').handlers.click({target:h.el('playlist-window'),clientX:0,clientY:0});assert.equal(h.el('playlist-window').open,false);
@@ -61,7 +64,7 @@ test('gallery shows only filename, size and a plain stored date on separate line
 test('larger browser previews widen the actual drawing area, preserve aspect and leave grid unchanged',()=>{
  const h=harness(1);h.state.items[0].thumbnail={width:320,height:105};h.browser.open();
  const canvas=()=>h.el('playlist-items').children[0].children[0];
- const normal=canvas();assert.equal(normal.width,320);assert.equal(normal.height,180);
+ const normal={width:canvas().width,height:canvas().height,draws:canvas().draws};assert.equal(normal.width,320);assert.equal(normal.height,180);
  h.state.doubleHeightRows=true;h.browser.render();const large=canvas();
  assert.equal(large.width,640);assert.equal(large.height,280);
  const [,x,y,w,height]=large.draws[0];assert.equal(w,640);assert.equal(height,210);assert.equal(w/height,320/105);assert.equal(x,0);assert.equal(y,35);
@@ -138,8 +141,8 @@ test('desktop scrolls current clip into view on every reopen, and page navigatio
  h.el('playlist-page-next').click();assert.equal(rows()[0].dataset.clipId,'1:24');assert.deepEqual(rows()[0].scrollOptions,{block:'nearest'});
  h.el('playlist-page-back').click();assert.equal(rows()[0].dataset.clipId,'1:12');assert.deepEqual(rows()[0].scrollOptions,{block:'nearest'});
  h.state.selectedId='1:23';h.browser.render();selected=rows().find(n=>n.dataset.clipId==='1:23');assert.deepEqual(selected.scrollOptions,{block:'nearest'});
- selected.focus();h.el('playlist-window').scrollTop=777;h.state.version++;h.browser.render();
- assert.equal(h.el('playlist-window').scrollTop,777);assert.deepEqual(h.document.activeElement.focusOptions,{preventScroll:true});assert.equal(h.document.activeElement.scrollCalls,undefined,'metadata alone must not scroll');
+ selected.focus();const scrolls=selected.scrollCalls;h.el('playlist-window').scrollTop=777;h.state.version++;h.browser.render();
+ assert.equal(h.el('playlist-window').scrollTop,777);assert.equal(h.document.activeElement,selected);assert.equal(selected.scrollCalls,scrolls,'metadata alone must not scroll');
  delete globalThis.document;
 });
 test('manual desktop scroll anchors the first viewport-visible clip on density/layout changes',()=>{
@@ -152,5 +155,24 @@ test('manual desktop scroll anchors the first viewport-visible clip on density/l
   h.el('playlist-layout').click();assert.deepEqual(rows().find(n=>n.dataset.clipId==='1:20').scrollOptions,{block:'nearest'});
   h.el('playlist-layout').click();assert.equal(rows()[0].dataset.clipId,'1:18');assert.deepEqual(rows().find(n=>n.dataset.clipId==='1:20').scrollOptions,{block:'nearest'});
  }
+ delete globalThis.document;
+});
+
+test('late previews and metadata repaint the pressed and focused item instead of replacing it',()=>{
+ const h=harness(3);h.browser.open();const list=h.el('playlist-items'),items=()=>list.children,before=items().slice(),pressed=before[1];let moves=0;
+ const replace=list.replaceChildren;list.replaceChildren=function(...nodes){moves++;replace.apply(this,nodes);};
+ pressed.focus();h.document.activeElement=pressed;delete pressed.focusOptions;
+ h.state.items.forEach(item=>{item.thumbnail={width:320,height:180};item.thumbnailDone=true;item.dateTaken=Date.UTC(2024,0,1);h.state.version++;h.browser.render();});
+ assert.deepEqual(items(),before);assert.equal(moves,0,'a node that leaves the document between press and release gets no click');assert.equal(pressed.focusOptions,undefined);
+ assert.equal(pressed.children[0].draws.length,1);assert.equal(pressed.children[0].labels.length,0);assert.equal(pressed.children[1].children[2].textContent,'2024-01-01 00:00:00');
+ h.state.selectedId='1:1';h.browser.render();assert.deepEqual(items().map(node=>node.attrs['aria-current']),['false','true','false']);
+ pressed.click();assert.deepEqual(h.selected,['1:1']);
+ delete globalThis.document;
+});
+test('a reordered page keeps its nodes and focus, and drops the nodes that left it',()=>{
+ const h=harness(15);h.browser.open();const [first,second]=h.el('playlist-items').children;second.focus();delete second.focusOptions;
+ h.state.items=h.state.items.slice().reverse();h.state.items.push(...h.state.items.splice(0,13));h.state.version++;h.browser.render();
+ const nodes=h.el('playlist-items').children;assert.deepEqual(nodes.slice(0,2),[second,first]);assert.deepEqual(second.focusOptions,{preventScroll:true});assert.equal(h.document.activeElement,second);
+ h.el('playlist-page-next').click();h.el('playlist-page-back').click();assert.notEqual(h.el('playlist-items').children[0],second,'pages off screen hold no canvases');
  delete globalThis.document;
 });
