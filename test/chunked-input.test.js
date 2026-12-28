@@ -301,3 +301,32 @@ test('a partly copied sample is dropped by a seek or a failed second chunk witho
   const after=input.read({offset:13,size:8},0);for(let i=0;i<4;i++){file.finish();await tick();}assert.deepEqual(await after,bytes(13,8));bounded(input);
  }finally{input.close();file.finish();await tick();assert.equal(input.getDiagnostics().reservedBytes,0);}
 });
+
+test('canceling the only foreground reader before or after failure settles never poisons a later reader',{timeout:3000},async()=>{
+ // Case 1: foreground reader canceled before failure settles (settled() sees !entry.refs and transitions to 'retry').
+ const file1=source(64,{deferred:true,failOnceAt:0}),input1=createChunkedInput(file1,{chunkBytes:16});
+ try{
+  const canceled=input1.read({offset:0,size:4},0);await tick();
+  input1.cancelTrack(0);await assert.rejects(canceled,{name:'AbortError'});
+  file1.finish();
+  // Let settled() run before drain(), then immediately issue a new read.
+  await Promise.resolve();await Promise.resolve();
+  const retry=input1.read({offset:0,size:4},1);
+  await tick();file1.finish();
+  assert.deepEqual(await retry,bytes(0,4));
+  assert.equal(file1.calls.filter(([start])=>start===0).length,2);
+ }finally{input1.close();file1.finish();await tick();}
+ // Case 2: foreground reader still attached when failure settles (state becomes 'error'), canceled before drain(), new reader arrives before drain().
+ const file2=source(64,{deferred:true,failOnceAt:0}),input2=createChunkedInput(file2,{chunkBytes:16});
+ try{
+  const first=input2.read({offset:0,size:4},0);await tick();
+  file2.finish();
+  await Promise.resolve();await Promise.resolve();
+  input2.cancelTrack(0);
+  const second=input2.read({offset:0,size:4},1);
+  await assert.rejects(first,{name:'AbortError'});
+  await tick();file2.finish();
+  assert.deepEqual(await second,bytes(0,4));
+  assert.equal(file2.calls.filter(([start])=>start===0).length,2);
+ }finally{input2.close();file2.finish();await tick();}
+});

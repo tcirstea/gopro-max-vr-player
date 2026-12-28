@@ -21,15 +21,15 @@ export function telemetrySamples(v,fileSize){
   const mdhd=need(v,trak,['mdia','mdhd']);if(mdhd.start>=mdhd.end)throw new Error('Invalid telemetry timescale.');
   const version=v.getUint8(mdhd.start);if(version>1||mdhd.start+(version?32:20)>mdhd.end)throw new Error('Invalid telemetry timescale.');
   const scale=v.getUint32(mdhd.start+(version?20:12));if(!scale)throw new Error('Zero telemetry timescale.');
-  const edits=descend(v,trak,['edts','elst']);if(edits){if(edits.start>=edits.end)throw new Error('Truncated telemetry edit list.');const ver=v.getUint8(edits.start);if(ver>1)throw new Error('Telemetry edit offsets are unsupported.');const r=rows(v,edits,ver?20:12);if(r.length>1||r.some(o=>(ver?Number(v.getBigInt64(o+8)):v.getInt32(o+4))!==0))throw new Error('Telemetry edit offsets are unsupported.');}
+  const edits=descend(v,trak,['edts','elst']);if(edits){if(edits.start>=edits.end)throw new Error('Truncated telemetry edit list.');const ver=v.getUint8(edits.start);if(ver>1)throw new Error('Telemetry edit offsets are unsupported.');const r=rows(v,edits,ver?20:12);if(r.length>1||r.some(o=>(ver?v.getBigInt64(o+8)!==0n:v.getInt32(o+4)!==0)||v.getInt16(o+(ver?16:8))!==1||v.getInt16(o+(ver?18:10))!==0))throw new Error('Telemetry edit offsets are unsupported.');}
   const sz=need(v,stbl,['stsz']);if(sz.start+12>sz.end)throw new Error('Truncated telemetry sizes.');const fixed=v.getUint32(sz.start+4),count=v.getUint32(sz.start+8);
   if(!count||count>MAX_PACKETS||(!fixed&&sz.start+12+count*4>sz.end))throw new Error('Invalid telemetry sample count.');
   const samples=Array.from({length:count},(_,i)=>({size:fixed||v.getUint32(sz.start+12+4*i),offset:0,timestamp:0,duration:0}));
   if(samples.some(s=>!s.size||s.size>MAX_PACKET_BYTES))throw new Error('Telemetry packet exceeds the 1 MiB limit.');
   let index=0,ticks=0;
-  for(const o of rows(v,need(v,stbl,['stts']),8)){const n=v.getUint32(o),delta=v.getUint32(o+4);if(!n||!delta||index+n>count)throw new Error('Invalid telemetry timing.');for(let j=0;j<n;j++){const sample=samples[index++];sample.timestamp=Math.round(ticks/scale*1e6);ticks+=delta;sample.duration=Math.round(ticks/scale*1e6)-sample.timestamp;}}
+  for(const o of rows(v,need(v,stbl,['stts']),8)){const n=v.getUint32(o),delta=v.getUint32(o+4);if(!n||!delta||index+n>count)throw new Error('Invalid telemetry timing.');for(let j=0;j<n;j++){const sample=samples[index++];sample.timestamp=Math.round(ticks/scale*1e6);ticks+=delta;const next=Math.round(ticks/scale*1e6);sample.duration=next-sample.timestamp;if(!Number.isSafeInteger(sample.timestamp)||!Number.isSafeInteger(sample.duration)||!Number.isSafeInteger(next))throw new Error('Invalid telemetry timing.');}}
   if(index!==count||!Number.isSafeInteger(ticks))throw new Error('Incomplete telemetry timing.');
-  const ctts=descend(v,stbl,['ctts']);if(ctts&&rows(v,ctts,8).some(o=>v.getUint32(o+4)!==0))throw new Error('Reordered telemetry is unsupported.');
+  const ctts=descend(v,stbl,['ctts']);if(ctts){const r=rows(v,ctts,8);if(v.getUint8(ctts.start)>1)throw new Error('Invalid telemetry composition timing.');let total=0;for(const o of r){const n=v.getUint32(o);if(!n)throw new Error('Invalid telemetry composition timing.');if(v.getUint32(o+4)!==0)throw new Error('Reordered telemetry is unsupported.');total+=n;}if(total!==count)throw new Error('Invalid telemetry composition timing.');}
   const co=descend(v,stbl,['stco'])||need(v,stbl,['co64']),wide=co.type==='co64';
   const offsets=rows(v,co,wide?8:4).map(o=>wide?Number(v.getBigUint64(o)):v.getUint32(o));
   const sc=rows(v,need(v,stbl,['stsc']),12).map(o=>({first:v.getUint32(o),count:v.getUint32(o+4),description:v.getUint32(o+8)}));

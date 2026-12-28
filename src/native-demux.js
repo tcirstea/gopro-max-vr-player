@@ -13,10 +13,10 @@ export function createSampleReader(file,windowBytes=READ_AHEAD_BYTES){
  const stats={readOperations:0,bytesRead:0,cacheHits:0,readMilliseconds:0,maxReadMilliseconds:0};
  return {
   async read(sample){
-   const token=++request;
    const {offset,size}=sample;
-   if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<=0||size>MAX_SAMPLE_BYTES||offset+size>file.size)throw new Error('Sample points outside the local file or exceeds the safety limit.');
+   if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<=0||size>MAX_SAMPLE_BYTES||!Number.isSafeInteger(offset+size)||offset+size>file.size)throw new Error('Sample points outside the local file or exceeds the safety limit.');
    if(cached&&offset>=cacheStart&&offset+size<=cacheStart+cached.byteLength){stats.cacheHits++;return new Uint8Array(cached,offset-cacheStart,size);}
+   const token=++request;
    // Large samples use an exact read and are not retained in the cache.
    const end=Math.min(file.size,offset+Math.max(size,windowBytes));
    const start=performance.now();stats.readOperations++;
@@ -37,9 +37,15 @@ export const SMALL_FILE_PRELOAD_BYTES=64*1024*1024;
 export function createMovieInput(file,tracks=[]){
  if(file.size>SMALL_FILE_PRELOAD_BYTES){
   const input=createChunkedInput(file,{tracks});
+  let preparation=null;
   // A one-byte demand warms just the first video chunk. No sample-table
   // lookahead or second chunk is requested until the movie is promoted.
-  return {prepare:()=>input.read({offset:tracks[0]?.samples[0]?.offset||0,size:1},0,0,false).then(()=>{}),read:(...args)=>input.read(...args),cancelTrack:input.cancelTrack,reset:()=>input.reset(),close:()=>input.close(),getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};
+  function prepare(){
+   if(preparation)return preparation;
+   const job=input.read({offset:tracks[0]?.samples[0]?.offset||0,size:1},0,0,false).then(()=>{if(preparation===job)preparation=null;},error=>{if(preparation===job)preparation=null;throw error;});
+   return preparation=job;
+  }
+  return {prepare,read:(...args)=>input.read(...args),cancelTrack:input.cancelTrack,reset(){preparation=null;input.reset();},close(){preparation=null;input.close();},getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};
  }
  const reader=createSampleReader(file,SMALL_FILE_PRELOAD_BYTES);
  let preparation=null,ready=false,closed=false;
@@ -86,17 +92,17 @@ export async function demuxNative(file){
   if(!entry||!['hvc1','hev1'].includes(entry.type)||entry.start+78>entry.end)throw new Error('Native playback requires two HEVC video tracks.');
   const hvcc=children(v,entry.start+78,entry.end).find(b=>b.type==='hvcC');if(!hvcc)throw new Error('Missing HEVC configuration.');
   const description=new Uint8Array(v.buffer.slice(v.byteOffset+hvcc.start,v.byteOffset+hvcc.end));
-  const mdhd=requireBox(v,trak,['mdia','mdhd']),version=v.getUint8(mdhd.start);if(version>1||mdhd.start+(version?32:20)>mdhd.end)throw new Error('Invalid media timescale.');
+  const mdhd=requireBox(v,trak,['mdia','mdhd']);if(mdhd.start>=mdhd.end)throw new Error('Invalid media timescale.');const version=v.getUint8(mdhd.start);if(version>1||mdhd.start+(version?32:20)>mdhd.end)throw new Error('Invalid media timescale.');
   const timescale=v.getUint32(mdhd.start+(version?20:12));if(!timescale)throw new Error('Invalid zero timescale.');
-  const edits=descend(v,trak,['edts','elst']);if(edits){const ver=v.getUint8(edits.start),rows=table(v,edits,ver?20:12);if(ver>1||rows.length>1||rows.some(o=>(ver?Number(v.getBigInt64(o+8)):v.getInt32(o+4))!==0))throw new Error('Nonzero edit-list offsets are not yet supported.');}
+  const edits=descend(v,trak,['edts','elst']);if(edits){if(edits.start>=edits.end)throw new Error('Truncated edit list.');const ver=v.getUint8(edits.start);if(ver>1)throw new Error('Nonzero edit-list offsets are not yet supported.');const rows=table(v,edits,ver?20:12);if(rows.length>1||rows.some(o=>(ver?v.getBigInt64(o+8)!==0n:v.getInt32(o+4)!==0)||v.getInt16(o+(ver?16:8))!==1||v.getInt16(o+(ver?18:10))!==0))throw new Error('Nonzero edit-list offsets are not yet supported.');}
   const sz=requireBox(v,stbl,['stsz']);if(sz.start+12>sz.end)throw new Error('Truncated sample sizes.');const fixed=v.getUint32(sz.start+4),n=v.getUint32(sz.start+8);
   if(!n||n>MAX_SAMPLES||(!fixed&&sz.start+12+4*n>sz.end))throw new Error('Invalid or oversized sample count.');
   const samples=Array.from({length:n},(_,i)=>({size:fixed||v.getUint32(sz.start+12+i*4),offset:0,timestamp:0,duration:0,key:false}));
   if(samples.some(s=>!s.size||s.size>MAX_SAMPLE_BYTES))throw new Error('Video sample exceeds the 32 MiB safety limit.');
   let index=0,ticks=0;const stts=requireBox(v,stbl,['stts']);
-  for(const o of table(v,stts,8)){const count=v.getUint32(o),delta=v.getUint32(o+4);if(!count||!delta||index+count>n)throw new Error('Invalid decoding timestamps.');for(let j=0;j<count;j++){const s=samples[index++];s.timestamp=Math.round(ticks/timescale*1e6);ticks+=delta;s.duration=Math.round(ticks/timescale*1e6)-s.timestamp;}}
+  for(const o of table(v,stts,8)){const count=v.getUint32(o),delta=v.getUint32(o+4);if(!count||!delta||index+count>n)throw new Error('Invalid decoding timestamps.');for(let j=0;j<count;j++){const s=samples[index++];s.timestamp=Math.round(ticks/timescale*1e6);ticks+=delta;const next=Math.round(ticks/timescale*1e6);s.duration=next-s.timestamp;if(!Number.isSafeInteger(s.timestamp)||!Number.isSafeInteger(s.duration)||!Number.isSafeInteger(next))throw new Error('Invalid decoding timestamps.');}}
   if(index!==n||!Number.isSafeInteger(ticks))throw new Error('Incomplete decoding timestamps.');
-  const ctts=descend(v,stbl,['ctts']);if(ctts){let count=0;for(const o of table(v,ctts,8)){count+=v.getUint32(o);if(v.getUint32(o+4)!==0)throw new Error('Reordered HEVC timestamps are not yet supported.');}if(count!==n)throw new Error('Invalid composition timestamps.');}
+  const ctts=descend(v,stbl,['ctts']);if(ctts){const rows=table(v,ctts,8);if(v.getUint8(ctts.start)>1)throw new Error('Invalid composition timestamps.');let count=0;for(const o of rows){const c=v.getUint32(o);if(!c)throw new Error('Invalid composition timestamps.');if(v.getUint32(o+4)!==0)throw new Error('Reordered HEVC timestamps are not yet supported.');count+=c;}if(count!==n)throw new Error('Invalid composition timestamps.');}
   const sync=descend(v,stbl,['stss']);if(sync){for(const o of table(v,sync,4)){const i=v.getUint32(o)-1;if(i<0||i>=n)throw new Error('Invalid sync sample.');samples[i].key=true;}}else samples.forEach(s=>s.key=true);
   if(!samples[0].key)throw new Error('Video does not begin with a sync sample.');
   const co=descend(v,stbl,['stco'])||requireBox(v,stbl,['co64']),wide=co.type==='co64';

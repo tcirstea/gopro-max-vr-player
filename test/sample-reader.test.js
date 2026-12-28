@@ -110,3 +110,31 @@ test('failed small-file preparation is retried by the next consumer, not replaye
   assert.equal(reads,2);assert.equal(input.getInputState().preparing,false);
  }finally{input.close();}
 });
+
+test('cache hit and invalid read during an in-flight miss do not discard the fetched window',async()=>{
+ const file=source(),pending=[];
+ const reader=createSampleReader({...file,slice(start,end){return {arrayBuffer:()=>new Promise(resolve=>pending.push(()=>resolve(file.bytes.slice(start,end).buffer)))};}},8);
+ const first=reader.read({offset:0,size:4});pending.shift()();assert.deepEqual(await first,file.bytes.slice(0,4));
+ const miss=reader.read({offset:32,size:4});
+ assert.deepEqual(await reader.read({offset:4,size:4}),file.bytes.slice(4,8),'cache hit while miss is in flight');
+ await assert.rejects(reader.read({offset:-1,size:4}),/outside.*safety/);
+ pending.shift()();assert.deepEqual(await miss,file.bytes.slice(32,36));
+ assert.deepEqual(await reader.read({offset:36,size:4}),file.bytes.slice(36,40));
+ assert.equal(reader.getDiagnostics().readOperations,2);assert.equal(reader.getDiagnostics().cacheHits,2);
+});
+
+test('concurrent large-file prepare calls deduplicate into one read and retry after failure',async()=>{
+ let reads=0,pending=[];
+ const size=SMALL_FILE_PRELOAD_BYTES*2,tracks=[{samples:[{offset:8,size:4}]}];
+ const input=createMovieInput({size,slice(a,b){reads++;return {arrayBuffer:()=>new Promise((resolve,reject)=>pending.push(()=>reads===1?reject(new Error('Transient chunk error')):resolve(new ArrayBuffer(b-a))))};}},tracks);
+ try{
+  const first=Promise.allSettled([input.prepare(),input.prepare()]);
+  await new Promise(r=>setImmediate(r));assert.equal(reads,1);
+  pending.shift()();
+  const failed=await first;assert.ok(failed.every(r=>r.status==='rejected'));
+  const second=Promise.all([input.prepare(),input.prepare()]);
+  await new Promise(r=>setImmediate(r));assert.equal(reads,2);
+  pending.shift()();await second;
+  assert.equal(input.getInputState().preparing,false);
+ }finally{input.close();}
+});

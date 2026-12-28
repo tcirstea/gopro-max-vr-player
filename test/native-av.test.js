@@ -182,3 +182,28 @@ test('audio plays through a video tail that has no partner frames and ends the c
   assert.ok(Math.abs(sources.reduce((sum,s)=>sum+s.duration,0)-4)<.02,'all audio is scheduled exactly once');
  },{file:fixture({video:[[[100,40]],[[60,40],[1,1600]]]})});
 });
+
+test('spatial fallback during playback preserves live audio clock when rebuffering and exposes resumeAudio',async()=>{
+ await harness(async({player,videos,contexts,tick,settle})=>{
+  assert.equal(typeof player.resumeAudio,'function');
+  assert.equal(player.resumeAudio(),undefined,'resumeAudio is a no-op while paused');
+  videos.forEach(v=>v.emit(8));await settle();tick(0);
+  await player.play({reason:'user'});await settle();tick(1);
+  const ctx=contexts[0],node=()=>({connect(){},disconnect(){},setPosition(){},setOrientation(){},frequency:{},Q:{},threshold:{},knee:{},ratio:{},attack:{},release:{}});
+  Object.assign(ctx,{listener:node(),createPanner:node,createBiquadFilter:node,createChannelSplitter:node,createDynamicsCompressor:node});
+  player.setAudioMode('ambisonic');await settle();tick(2);
+  ctx.currentTime=.09;
+  // Trigger spatial fallback via a failing Web Audio listener update while live audio clock is ahead of last RAF mediaClock.
+  ctx.listener.setOrientation=()=>{throw new Error('spatial device lost');};
+  player.setViewRotation([0,0,1,0,1,0,-1,0,0]);
+  assert.equal(player.audioState.mode,'stereo');assert.equal(player.audioState.fallback,true);
+  // Delay AAC decoding so the next tick enters buffering before stereo is ready.
+  const origDecode=AudioDecoder.prototype.decode;AudioDecoder.prototype.decode=()=>{};
+  tick(91);
+  AudioDecoder.prototype.decode=origDecode;
+  assert.equal(player.getDiagnostics().state.buffering,true);
+  assert.ok(Math.abs(player.getDiagnostics().state.mediaClock-.07)<1e-6,`buffering rewound clock to ${player.getDiagnostics().state.mediaClock}`);
+  player.resumeAudio();
+  player.close();assert.equal(player.resumeAudio(),undefined);
+ },{file:fixture({spatial:true})});
+});

@@ -239,3 +239,112 @@ test('native initial offset starts paired decoding at requested time without an 
   assert.equal(presented[0],1200000);assert.equal(p.currentTime,1.234);assert.equal(p.playing,false);
  },{initialTime:1.234});
 });
+
+test('missing VideoFrame duration uses exact demuxed sample duration for seek filtering and playback',async()=>{
+ // 60fps (~16.67ms): seeking to 25ms must drop frame 0 (ends at 16.67ms) rather than keeping it via a 33.37ms fallback.
+ const fps60=fixture({stts:[[[60,16]],[[60,16]]]});
+ await delayedHarness(async({decoders,presented,tick,settle})=>{
+  decoders.forEach(d=>d.emit(4));await settle();tick(0);
+  assert.equal(presented[0],16000);
+ },{file:fps60,initialTime:.025,durations:false});
+});
+
+test('duplicate decoder output timestamp does not desync in-flight tracking',async()=>{
+ const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
+ const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),decoders=[],frames=[],presented=[];
+ class Decoder{
+  static async isConfigSupported(){return {supported:true};}
+  constructor(opts){this.opts=opts;this.state='configured';this.chunks=[];decoders.push(this);}
+  configure(){} decode(chunk){this.chunks.push(chunk);}
+  emitDupFirst(){const c=this.chunks.shift();for(let i=0;i<2;i++){const f={timestamp:c.timestamp,duration:null,closed:false,close(){this.closed=true;}};frames.push(f);this.opts.output(f);}}
+  emitNext(){const c=this.chunks.shift();const f={timestamp:c.timestamp,duration:null,closed:false,close(){this.closed=true;}};frames.push(f);this.opts.output(f);}
+  async flush(){} close(){this.state='closed';}
+ }
+ Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(x){Object.assign(this,x);}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+ let p;const settle=()=>new Promise(r=>setImmediate(r));
+ try{
+  p=await createNativePlayer(fixture({counts:[30,30]}),{autoTick:false,onFrames(a,b){presented.push(a.timestamp);}});await settle();
+  decoders.forEach(d=>d.emitDupFirst());await settle();
+  decoders.forEach(d=>d.emitNext());await settle();
+  const tracks=p.getDiagnostics().tracks;
+  assert.deepEqual(tracks.map(t=>t.pending),decoders.map(d=>d.chunks.length));
+  assert.deepEqual(tracks.map(t=>t.skipped),[0,0]);
+  p.advance(0);assert.deepEqual(presented,[0]);
+ }finally{p?.close();assert.ok(frames.every(f=>f.closed));Object.assign(globalThis,saved);}
+});
+
+test('paused seek presents the first available pair even when past desired + 2ms',async()=>{
+ await delayedHarness(async({decoders,presented,tick,settle})=>{
+  decoders.forEach(d=>d.emit(4));await settle();tick(0);
+  assert.deepEqual(presented,[40000]);
+  tick(100);assert.deepEqual(presented,[40000]);
+ },{skip:(_,time)=>time===0});
+});
+
+test('failure closes shown frames, cancels rAF, suppresses duplicate startup onError, and guards methods',async()=>{
+ const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
+ const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
+ // Startup configure failure rejects without firing onError.
+ let startupErrors=0,allocations=0;
+ Object.assign(globalThis,{isSecureContext:true,VideoDecoder:class{static async isConfigSupported(){return {supported:true};}constructor(){this.state='unconfigured';allocations++;}configure(){if(allocations===2)throw new Error('Init fail');this.state='configured';}close(){this.state='closed';}},EncodedVideoChunk:class{},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+ try{await assert.rejects(createNativePlayer(fixture(),{onFrames(){},onError(){startupErrors++;}}),/Init fail/);assert.equal(startupErrors,0);}finally{Object.assign(globalThis,saved);}
+ // Runtime failure closes shown frames, cancels rAF, stops rescheduling, and guards pause/setMuted/setAudioMode.
+ const decoders=[],frames=[];let callback,rafCount=0,canceled=0,errors=0,states=0;
+ class Decoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';this.chunks=[];decoders.push(this);}configure(){}decode(c){this.chunks.push(c);}emit(n=1){for(const c of this.chunks.splice(0,n)){const f={timestamp:c.timestamp,duration:c.duration,closes:0,close(){this.closes++;}};frames.push(f);this.o.output(f);}}async flush(){}close(){this.state='closed';}}
+ Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(x){Object.assign(this,x);}},requestAnimationFrame:cb=>{callback=cb;return ++rafCount;},cancelAnimationFrame:id=>{canceled=id;}});
+ let p;const settle=()=>new Promise(r=>setImmediate(r));
+ try{
+  p=await createNativePlayer(fixture({counts:[10,10]}),{onFrames(){},onState(){states++;},onError(){errors++;}});await settle();
+  decoders.forEach(d=>d.emit(1));await settle();callback(0);
+  assert.equal(frames.length,2);assert.ok(frames.every(f=>f.closes===0));
+  const rafBeforeFail=rafCount;
+  decoders[0].o.error(new Error('Runtime fail'));
+  assert.equal(errors,1);assert.equal(canceled,rafBeforeFail);assert.ok(frames.every(f=>f.closes===1),'shown frames closed on fail');
+  const statesAfterFail=states;
+  callback(100);assert.equal(rafCount,rafBeforeFail,'failed player does not reschedule rAF');
+  p.pause();p.setMuted(false);p.setAudioMode('stereo');
+  assert.equal(states,statesAfterFail,'guarded methods do not notify after failure');
+ }finally{p?.close();Object.assign(globalThis,saved);}
+});
+
+test('onState throwing during tick does not double-close presented frames',async()=>{
+ const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
+ const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),decoders=[],frames=[];
+ class Decoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';this.chunks=[];decoders.push(this);}configure(){}decode(c){this.chunks.push(c);}emit(n=1){for(const c of this.chunks.splice(0,n)){const f={timestamp:c.timestamp,duration:c.duration,closes:0,close(){this.closes++;}};frames.push(f);this.o.output(f);}}async flush(){}close(){this.state='closed';}}
+ Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(x){Object.assign(this,x);}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+ let p,boom=false;const settle=()=>new Promise(r=>setImmediate(r));
+ try{
+  p=await createNativePlayer(fixture({counts:[10,10]}),{autoTick:false,onFrames(){},onState(){if(boom)throw new Error('UI error');}});await settle();
+  decoders.forEach(d=>d.emit(1));await settle();boom=true;
+  assert.throws(()=>p.advance(0),/UI error/);
+  assert.deepEqual(frames.map(f=>f.closes),[0,0],'presented frames remain open until close/replacement');
+  p.close();assert.deepEqual(frames.map(f=>f.closes),[1,1],'close releases presented frames exactly once');
+ }finally{p?.close();Object.assign(globalThis,saved);}
+});
+
+test('demuxNative validates mdhd, elst playback rate/version, stts safe integers, and ctts version/counts',async()=>{
+ const hvcc=Buffer.alloc(23);hvcc[0]=1;hvcc[1]=1;hvcc[2]=0x60;hvcc[12]=153;
+ function custom({mdhd,elst,count=2,stts=box('stts',words(0,1,count,40)),ctts,timescale=1000}={}){
+  function track(){
+   const h=Buffer.alloc(12);h.write('vide',8);const entry=Buffer.alloc(78);entry.writeUInt16BE(4096,24);entry.writeUInt16BE(1344,26);
+   const stbl=box('stbl',box('stsd',words(0,1),box('hvc1',entry,box('hvcC',hvcc))),box('stsz',words(0,1,count)),stts,box('stss',words(0,1,1)),box('stsc',words(0,1,1,count,1)),box('stco',words(0,1,8)),...(ctts?[ctts]:[]));
+   return box('trak',...(elst?[box('edts',elst)]:[]),box('mdia',box('hdlr',h),mdhd||box('mdhd',words(0,0,0,timescale,80)),box('minf',stbl)));
+  }
+  return new File([box('mdat',Buffer.alloc(count+4)),box('moov',track(),track())],'sample.360');
+ }
+ const elstV0=(dur,media,rateInt,rateFrac)=>{const b=Buffer.alloc(20);b.writeUInt32BE(1,4);b.writeUInt32BE(dur,8);b.writeInt32BE(media,12);b.writeInt16BE(rateInt,16);b.writeInt16BE(rateFrac,18);return box('elst',b);};
+ // Valid identity edit list passes
+ assert.equal((await demuxNative(custom({elst:elstV0(80,0,1,0)}))).tracks.length,2);
+ // Empty mdhd, empty elst, elst v2, non-unit elst playback rate
+ await assert.rejects(demuxNative(custom({mdhd:box('mdhd')})),/Invalid media timescale/);
+ await assert.rejects(demuxNative(custom({elst:box('elst')})),/Truncated edit list/);
+ await assert.rejects(demuxNative(custom({elst:box('elst',words(0x02000000,1,0,0,0))})),/edit-list/);
+ await assert.rejects(demuxNative(custom({elst:elstV0(80,0,2,0)})),/edit-list/);
+ await assert.rejects(demuxNative(custom({elst:elstV0(80,0,1,1)})),/edit-list/);
+ // stts timestamp/duration exceeding MAX_SAFE_INTEGER while ticks remain safe
+ await assert.rejects(demuxNative(custom({count:3,timescale:1,stts:box('stts',words(0,1,3,0xffffffff))})),/Invalid decoding timestamps/);
+ // ctts version > 1, zero sample count entry, mismatched sum
+ await assert.rejects(demuxNative(custom({ctts:box('ctts',words(0x02000000,1,2,0))})),/Invalid composition timestamps/);
+ await assert.rejects(demuxNative(custom({ctts:box('ctts',words(0,2,0,0,2,0))})),/Invalid composition timestamps/);
+ await assert.rejects(demuxNative(custom({ctts:box('ctts',words(0,1,1,0))})),/Invalid composition timestamps/);
+});

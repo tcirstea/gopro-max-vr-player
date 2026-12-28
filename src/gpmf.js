@@ -6,7 +6,12 @@ export function parseGpmfOrientation(bytes){
  if(bytes.byteLength>MAX_PAYLOAD_BYTES)throw new Error('GPMF packet exceeds the 1 MiB limit.');
  const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);let records=0;
  const ascii=(o,n)=>String.fromCharCode(...new Uint8Array(v.buffer,v.byteOffset+o,n));
- function walk(start,end,depth){
+ function decode(field){
+  const spec=numeric[field.type];if(!spec||!field.size||field.size%spec[0])throw new Error('Unsupported GPMF orientation type.');
+  const values=[];for(let o=field.data;o<field.data+field.length;o+=spec[0]){const x=Number(v[spec[1]](o));if(!Number.isFinite(x)||((field.type==='J'||field.type==='j')&&!Number.isSafeInteger(x)))throw new Error('Invalid GPMF numeric value.');values.push(x);}
+  return {width:field.size/spec[0],values};
+ }
+ function walk(start,end,depth,inStream=false){
   if(depth>MAX_DEPTH)throw new Error('GPMF nesting exceeds the safety limit.');
   const out=[];let offset=start;
   while(offset<end){
@@ -16,23 +21,24 @@ export function parseGpmfOrientation(bytes){
    if(v.getUint8(offset)===0&&new Uint8Array(v.buffer,v.byteOffset+offset,end-offset).every(byte=>byte===0))return out;
    if(++records>MAX_RECORDS||offset+8>end)throw new Error('Truncated or oversized GPMF structure.');
    const key=ascii(offset,4),type=ascii(offset+4,1),size=v.getUint8(offset+5),count=v.getUint16(offset+6),length=size*count,data=offset+8,next=data+Math.ceil(length/4)*4;
-   if(!size||next>end)throw new Error('Invalid GPMF record length.');
-   if(type==='\0'){out.push({key,children:walk(data,data+length,depth+1)});}
-   else if(['SCAL','TSMP','STMP','CORI','IORI'].includes(key)){
-    const spec=numeric[type];if(!spec||size%spec[0])throw new Error('Unsupported GPMF orientation type.');
-    const values=[];for(let o=data;o<data+length;o+=spec[0]){const x=Number(v[spec[1]](o));if(!Number.isFinite(x)||((type==='J'||type==='j')&&!Number.isSafeInteger(x)))throw new Error('Invalid GPMF numeric value.');values.push(x);}
-    out.push({key,size,count,width:size/spec[0],values});
-   }
+   if((!size&&count>0)||next>end)throw new Error('Invalid GPMF record length.');
+   if(type==='\0'){out.push({key,children:walk(data,data+length,depth+1,key==='STRM')});}
+   else if(inStream&&['SCAL','TSMP','STMP','CORI','IORI'].includes(key)){out.push({key,type,size,count,data,length});}
    offset=next;
   }
   return out;
  }
  const streams=[];
  function collect(nodes){for(const node of nodes){if(node.key==='STRM'){
-   const fields=node.children||[],scal=fields.find(x=>x.key==='SCAL')?.values,total=fields.find(x=>x.key==='TSMP')?.values[0],stamp=fields.find(x=>x.key==='STMP')?.values[0];
-   for(const field of fields.filter(x=>x.key==='CORI'||x.key==='IORI')){
-    if(field.width!==4||!field.count||!Number.isSafeInteger(total)||total<field.count||!scal||![1,4].includes(scal.length)||scal.some(x=>!Number.isFinite(x)||x===0))throw new Error('Unsupported GPMF orientation shape or counter.');
-    const values=Array.from({length:field.count},(_,i)=>field.values.slice(i*4,i*4+4).map((x,j)=>x/scal[j%scal.length]));
+   const fields=node.children||[],orientations=fields.filter(x=>x.key==='CORI'||x.key==='IORI');
+   if(!orientations.length)continue;
+   const scalField=fields.find(x=>x.key==='SCAL'),tsmpField=fields.find(x=>x.key==='TSMP'),stmpField=fields.find(x=>x.key==='STMP');
+   const scal=scalField?decode(scalField).values:null,total=tsmpField?decode(tsmpField).values[0]:undefined;
+   let stamp;if(stmpField){try{stamp=decode(stmpField).values[0];}catch{}}
+   for(const field of orientations){
+    const {width,values:nums}=decode(field);
+    if(width!==4||!field.count||!Number.isSafeInteger(total)||total<field.count||!scal||![1,4].includes(scal.length)||scal.some(x=>!Number.isFinite(x)||x===0))throw new Error('Unsupported GPMF orientation shape or counter.');
+    const values=Array.from({length:field.count},(_,i)=>nums.slice(i*4,i*4+4).map((x,j)=>x/scal[j%scal.length]));
     if(values.some(q=>Math.abs(Math.hypot(...q)-1)>.05))throw new Error('Invalid GPMF orientation norm.');
     streams.push({key:field.key,total,stamp,values});
    }
