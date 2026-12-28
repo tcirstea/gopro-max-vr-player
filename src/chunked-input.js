@@ -107,10 +107,16 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
   for(;index<samples.length;index++){next=keysFor(samples[index]).filter(key=>!keys.includes(key));if(next.length)break;}
   ahead[trackIndex]=next;hints[trackIndex]={signature,index:sampleIndex,nextIndex:index,keys:next};
  }
+ // Switching audio releases one consumer immediately. Its physical read may
+ // still serve the video tracks, or a quick switch back to the same audio.
+ function cancelTrack(trackIndex){
+  const request=requests.get(trackIndex);
+  if(request){stats.canceledReads++;releaseRequest(request,aborted());}
+  current[trackIndex]=[];ahead[trackIndex]=[];hints[trackIndex]=null;
+ }
  function reset(){
   generation++;
-  for(const request of [...requests.values()]){stats.canceledReads++;releaseRequest(request,aborted());}
-  current.forEach(keys=>keys.length=0);ahead.forEach(keys=>keys.length=0);hints.fill(null);
+  for(let i=0;i<consumerCount;i++)cancelTrack(i);
   for(const [key,entry] of entries){
    if(entry.state==='ready'&&!closed)entry.generation=generation;
    else{entries.delete(key);if(entry.state==='ready'){reservedBytes-=entry.end-entry.start;entry.data=null;}}
@@ -134,7 +140,7 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
    const result=new Promise((resolve,reject)=>requests.set(trackIndex,{sample,trackIndex,entries:needed,resolve,reject}));
    queueDrain();return result;
   },
-  reset,
+  reset,cancelTrack,
   close(){if(closed)return;closed=true;reset();},
   getDiagnostics(){return {...stats,cachedBytes:[...entries.values()].reduce((sum,entry)=>sum+(entry.data?.byteLength||0),0),reservedBytes,activeReads,readAheadBytes:chunkBytes,cacheLimitBytes:budget,maxConcurrentReads};},
   getInputState(){return {strategy:'chunked-prefetch',preparing:!prepared&&!closed,chunkBytes,cacheLimitBytes:budget,maxConcurrentReads};}

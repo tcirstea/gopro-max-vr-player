@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createNativeAudio,pcm32ToPlanes} from '../src/native-audio.js';
+import {createChunkedInput} from '../src/chunked-input.js';
 const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-7,`${a} != ${b}`);
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function track({kind='pcm-s32le',mode=kind==='aac'?'stereo':'ambisonic',count=200,duration=count*.01,start=0,inputIndex=2}={}){return {kind,mode,inputIndex,channels:kind==='aac'?2:4,sampleRate:48000,duration,spatial:kind==='aac'?null:{order:1},config:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2},samples:Array.from({length:count},(_,i)=>({offset:i*7680,size:kind==='aac'?4:7680,timestamp:Math.round((start+i*.01)*1e6),duration:10000,frames:480,key:true}))};}
@@ -93,6 +94,31 @@ test('a decoder that silently loses packets leaves silence there and never stall
   for(let i=0;i<200;i++)assert.ok(heard.subarray(i*480,(i+1)*480).every(v=>v===(lost.includes(i)?0:1)),`packet ${i}`);
  },{lose:i=>lost.includes(i)});
 });
+test('a full batch of missing AAC output cannot deadlock startup or playback',async()=>{
+ for(const start of [0,58])await harness(async({create,contexts})=>{
+  const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();
+  const c=contexts[0];
+  for(let step=0;step<200&&a.clock()<2;step++){
+   // The player only polls readiness while it is waiting for more audio.
+   const at=a.clock();
+   if(a.readyEnd(at)>=Math.min(at+.04,2))a.schedule(at,2);
+   await settle();c.advance(c.currentTime+.016);
+  }
+  near(a.clock(),2);assert.equal(a.getDiagnostics().maxPending,24);
+  assert.equal(c.sources.reduce((n,s)=>n+frames(s),0),(200-48)*480);
+  assert.equal(a.available,true);
+ },{lose:i=>i>=start&&i<start+48});
+});
+test('AAC recovery waits for late output and ignores a flush from before a seek',async()=>harness(async({create,decoders,contexts})=>{
+ const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();
+ const c=contexts[0],d=decoders[0];let finish,flushes=0;
+ d.flush=()=>new Promise(resolve=>{flushes++;finish=resolve;});
+ near(a.readyEnd(),0);c.advance(.5);near(a.readyEnd(),0);near(a.readyEnd(),0);
+ assert.equal(flushes,1);d.emit(2);near(a.readyEnd(),.02);
+ a.seek(.6);await settle();assert.equal(a.getDiagnostics().pending,24);
+ finish();await settle();assert.equal(a.getDiagnostics().pending,24);
+ assert.equal(decoders[1].chunks.length,24);near(a.readyEnd(),.6);
+},{hold:true}));
 test('a packet that is merely late still holds the clock until a later one proves it lost',async()=>harness(async({create,decoders})=>{
  const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();const d=decoders[0];
  assert.equal(a.readyEnd(0),0);d.emit(4);near(a.readyEnd(0),.04);const late=d.chunks.shift();await settle();near(a.readyEnd(0),.04);near(a.readyEnd(.04),.04);
@@ -119,6 +145,37 @@ test('volume bounds and invalid values never produce invalid gain or change mute
  assert.equal(a.state.volume,.4);near(gain.value,.4);a.close();a.setVolume(.9);assert.equal(a.state.volume,.4);
 }));
 const both=()=>[track({kind:'aac'}),track({inputIndex:3})];
+test('switching back before the old sample arrives cancels audio alone and shares the pending physical read',async()=>harness(async({create})=>{
+ const tracks=both(),data=new Uint8Array(16384);let release;
+ for(const track of tracks)for(const sample of track.samples)sample.offset=0;
+ const file={size:data.length,slice(){return {arrayBuffer:()=>new Promise(resolve=>{release=()=>resolve(data.buffer);})};}};
+ const input=createChunkedInput(file,{chunkBytes:data.length,tracks:[{},{},...tracks]});
+ try{
+  const a=await create({...movie(tracks),read:input.read,cancelTrack:input.cancelTrack}),video=input.read({offset:0,size:1},0);
+  await a.unlock();await settle();
+  a.select('ambisonic',0);a.select('stereo',0);a.select('ambisonic',0);a.select('stereo',0);
+  release();await settle();assert.deepEqual(await video,new Uint8Array(1));
+  assert.equal(a.state.mode,'stereo');assert.equal(a.available,true);assert.equal(a.state.reason,null);
+  assert.ok(a.getDiagnostics().queuedBuffers>0);assert.ok(input.getDiagnostics().canceledReads>=3);assert.equal(input.getDiagnostics().readOperations,1);
+ }finally{input.close();}
+}));
+test('listener or buffer scheduling failures fall back without throwing from the render loop',async()=>{
+ for(const point of ['orientation','schedule'])await harness(async({create,contexts})=>{
+  const a=await create(movie(both()));a.select('ambisonic',0);await a.unlock();await settle();
+  const ctx=contexts[0];a.schedule(0,.08);ctx.advance(.06);const before=a.clock(),old=ctx.sources.slice();
+  if(point==='orientation'){
+   ctx.listener.forwardX.setValueAtTime=()=>{throw new Error('listener failed');};
+   a.setViewRotation([0,0,-1,0,1,0,1,0,0]);
+  }else{
+   const create=ctx.createBufferSource;
+   ctx.createBufferSource=()=>{throw new Error('schedule failed');};
+   a.schedule(before,.15);ctx.createBufferSource=create;
+  }
+  await settle();assert.equal(a.state.fallback,true);assert.equal(a.state.mode,'stereo');
+  assert.ok(old.every(s=>s.stopped||s.ended));near(a.clock(),before);a.schedule(before,.15);
+  assert.equal(ctx.sources.at(-1).buffer.numberOfChannels,2);
+ });
+});
 test('state explains why spatial, or all, audio is missing from a clip',async()=>{
  await harness(async({create})=>{
   const reason=async(tracks,audioIssues)=>{const a=await create({...movie(tracks),audioIssues});assert.equal(a.state.fallback,false);assert.deepEqual(a.getDiagnostics().issues,[...new Set(audioIssues)]);assert.equal(a.getDiagnostics().reason,a.state.reason);return a.state.reason;};

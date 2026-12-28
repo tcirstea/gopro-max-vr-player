@@ -35,8 +35,12 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   }catch(error){if(g===generation)fail(error);}finally{s.reading=false;}})();
  }
  function seek(seconds){
-  // A play() still waiting for the audio device starts from the new position.
-  if(closed||failed)return;ended=false;generation++;dispose();orientations.clear();movie.reset();stabilization?.reset();stats.seeks++;target=Math.max(0,Math.min(movie.duration-0.000001,Number(seconds)||0));currentTime=mediaClock=target;lastTick=null;buffering=playing;shownEnd=target;audio?.seek(target);
+  if(closed||failed)return;
+  // A pending Play follows the seek unless it reaches the end. Decode the last
+  // picture while paused and wait for a new Play before replaying from zero.
+  ended=!playing&&seconds>=movie.duration;
+  if(ended)playRequest++;
+  generation++;dispose();orientations.clear();movie.reset();stabilization?.reset();stats.seeks++;target=Math.max(0,Math.min(movie.duration-0.000001,Number(seconds)||0));currentTime=mediaClock=target;lastTick=null;buffering=playing;shownEnd=target;audio?.seek(target);
   shown.forEach(f=>f.close());shown=[];
   const g=generation;
   try { for(const [trackIndex,track] of movie.tracks.entries()){
@@ -102,9 +106,18 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   if(closed||failed||playing)return;
   const begin=()=>{if(ended||currentTime>=movie.duration)seek(0);mediaClock=Math.max(target,currentTime);lastTick=null;playing=true;setBuffering(true);notify();};
   if(!audio.available){begin();return;}
-  const request=++playRequest;return audio.unlock().then(()=>{if(request===playRequest&&!closed&&!failed)begin();});
+  const request=++playRequest;
+  // A failed track leaves video playable without sound. A refused device
+  // resume still requires a user gesture, so report it to the caller.
+  return audio.unlock().catch(error=>{if(request===playRequest&&audio.available)throw error;}).then(()=>{if(request===playRequest&&!closed&&!failed)begin();});
  },pause(){playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,
- setMuted(value){audio.setMuted(value);},setVolume(value){audio.setVolume(value);},setViewRotation(value){audio.setViewRotation(value);},setAudioMode(mode){const replay=ended;if(audio.select(mode,mediaClock)){seek(mediaClock);ended=replay;}},
+ setMuted(value){audio.setMuted(value);},setVolume(value){audio.setVolume(value);},setViewRotation(value){audio.setViewRotation(value);},
+ setAudioMode(mode){
+  // The device may have played another slice since the last render tick.
+  // Refill only audio there. Keep both video decoders and their queued frames.
+  const at=playing&&!buffering&&audio.available?audio.clock():mediaClock;
+  if(audio.select(mode,at,playing)){mediaClock=at;if(playing)setBuffering(true);}
+ },
  getDiagnostics(){return {version:7,audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,skipped:s.skipped,pending:s.inFlight.length,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
  close(){closed=true;playRequest++;generation++;audio?.close();stabilization?.close();orientations.clear();cancelAnimationFrame(raf);dispose();movie.close();shown.forEach(f=>f.close());shown=[];}};
 }

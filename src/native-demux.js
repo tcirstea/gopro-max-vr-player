@@ -39,7 +39,7 @@ export function createMovieInput(file,tracks=[]){
   const input=createChunkedInput(file,{tracks});
   // A one-byte demand warms just the first video chunk. No sample-table
   // lookahead or second chunk is requested until the movie is promoted.
-  return {prepare:()=>input.read({offset:tracks[0]?.samples[0]?.offset||0,size:1},0,0,false).then(()=>{}),read:(...args)=>input.read(...args),reset:()=>input.reset(),close:()=>input.close(),getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};
+  return {prepare:()=>input.read({offset:tracks[0]?.samples[0]?.offset||0,size:1},0,0,false).then(()=>{}),read:(...args)=>input.read(...args),cancelTrack:input.cancelTrack,reset:()=>input.reset(),close:()=>input.close(),getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};
  }
  const reader=createSampleReader(file,SMALL_FILE_PRELOAD_BYTES);
  let preparation=null,ready=false,closed=false;
