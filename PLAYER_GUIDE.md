@@ -4,7 +4,7 @@ Detailed controls and playback behavior. Start with the [README](README.md) for 
 
 ## Flat browser video
 
-MP4, WebM, Ogg and other containers are handed to the browser's media decoder. ISO-BMFF inspection is not required to succeed for ordinary browser media. This does **not** guarantee every codec in those containers will play. Unsupported media reports an error and remains skippable. Nothing is transcoded or uploaded. 360° MP4/equirectangular browser playback is intentionally unsupported; native original GoPro `.360` playback and the generated panorama demo remain separate paths.
+MP4, WebM, Ogg and other containers are handed to the browser's media decoder. ISO-BMFF inspection is not required to succeed for ordinary browser media. This does **not** guarantee every codec in those containers will play. Unsupported media reports an error and remains skippable. Some recorders save WebM files without a duration: these play, but the seek bar and Left/Right stay off unless the browser works the duration out, usually after reading the whole file. Nothing is transcoded or uploaded. 360° MP4/equirectangular browser playback is intentionally unsupported; native original GoPro `.360` playback and the generated panorama demo remain separate paths.
 
 Desktop viewing fits the complete picture with black bars, preserving portrait, square and landscape aspect ratios. Mouse pan/right-drag roll and keyboard tilt are disabled. Scroll or +/− scales the picture; middle-click restores the fitted size. Transport, sorted playlist navigation, relative seeks, next-clip preparation, volume and mute are shared with native playback.
 

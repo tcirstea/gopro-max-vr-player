@@ -242,6 +242,17 @@ function loadBrowserVideo(){
 }
 function applyMediaStart(){if(mediaStartTime!==null&&Number.isFinite(video.duration)){video.currentTime=Math.max(0,Math.min(video.duration,mediaStartTime));mediaStartTime=null;}}
 video.addEventListener('loadedmetadata',()=>{if(objectURL){try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);}}});
+function syncBrowserTime(){
+ const {currentTime,duration}=video,known=Number.isFinite(duration);
+ $('time').textContent=`${formatTime(currentTime)} / ${known?formatTime(duration):'--:--'}`;$('seek').value=known&&duration>0?currentTime/duration*1000:0;
+}
+// Recordings written as a live stream store no duration, so there is nothing to seek against
+// until the browser has read to their end and reports one through `durationchange`.
+function syncBrowserDuration(){
+ const known=Number.isFinite(video.duration);if(known&&pendingFile)seekDurations.set(pendingFile,video.duration);
+ $('seek').disabled=!known;syncBrowserTime();
+}
+function browserStatus(){status(`Video decoded locally: ${video.videoWidth} × ${video.videoHeight}. Flat 2D playback. Browser-video 360 projections are not supported.${Number.isFinite(video.duration)?'':' This file does not store its duration. Seeking becomes available if the browser works it out.'}`);}
 // `loadedmetadata` and `loadeddata` can arrive back to back. A start-time seek made in the first drops
 // readyState before the second is delivered, and `loadeddata` never repeats: finish on the next event instead.
 function finishBrowserLoad(){
@@ -250,12 +261,14 @@ function finishBrowserLoad(){
  if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;status('No playable video picture found in this file. Use Next to skip this clip.');return;}
  try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);return;}
  if(video.readyState<2){browserReady=false;return;}
- if(pendingFile&&Number.isFinite(video.duration))seekDurations.set(pendingFile,video.duration);
- syncBrowserVideo();$('play').disabled=false;$('seek').disabled=false;
- status(`Video decoded locally: ${video.videoWidth} × ${video.videoHeight}. Flat 2D playback. Browser-video 360 projections are not supported.`);
+ syncBrowserVideo();$('play').disabled=false;syncBrowserDuration();browserStatus();
  completeMediaReady(true);resumeWhenReady(generation);
 }
 for(const name of ['loadeddata','seeked','canplay'])video.addEventListener(name,finishBrowserLoad);
+video.addEventListener('durationchange',()=>{
+ if(!objectURL||!browserReady||$('play').disabled)return;
+ const learned=$('seek').disabled&&Number.isFinite(video.duration);syncBrowserDuration();if(learned)browserStatus();
+});
 video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;status('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
 async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){if(current===generation)status(`Playback blocked: ${error.message}`);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
 $('play').addEventListener('click',togglePlayback);
@@ -334,7 +347,7 @@ video.addEventListener('seeking',()=>{if(objectURL&&!nativePlayer)cancelPreloadF
 for(const name of ['waiting','stalled'])video.addEventListener(name,()=>{if(objectURL&&!nativePlayer){nextClipPreload.cancel();if(latestPlayback)latestPlayback={...latestPlayback,buffering:true};}});
 document.addEventListener?.('visibilitychange',()=>{if(document.hidden)nextClipPreload.cancel();else updateNextPreload();});
 video.addEventListener('ended',()=>{if(objectURL&&!nativePlayer&&video.ended)advancePlaylist(generation);});
-video.addEventListener('timeupdate',()=>{if(!objectURL||nativePlayer)return;if(!video.ended)updateNextPreload({playing:!video.paused,buffering:video.readyState<3||video.seeking,currentTime:video.currentTime,duration:video.duration});$('time').textContent=`${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;$('seek').value=Number.isFinite(video.duration)&&video.duration>0?video.currentTime/video.duration*1000:0;});
+video.addEventListener('timeupdate',()=>{if(!objectURL||nativePlayer)return;if(!video.ended)updateNextPreload({playing:!video.paused,buffering:video.readyState<3||video.seeking,currentTime:video.currentTime,duration:video.duration});syncBrowserTime();});
 $('seek').addEventListener('input',()=>{try{cancelRelativeSeek(true);const duration=nativePlayer?nativePlayer.duration:video.duration;if(!Number.isFinite(duration))return;const target=$('seek').value/1000*duration;applySeek(target);}catch(error){status(`Seeking failed: ${error.message}`);}});video.addEventListener('seeked',()=>renderer?.refresh());
 $('muted').addEventListener('change',()=>{preferences.muted=$('muted').checked;syncAudioPreferences();});
 $('volume').addEventListener('input',()=>{const value=Number($('volume').value);if(Number.isFinite(value)){preferences.volume=Math.max(0,Math.min(1,value));syncAudioPreferences();}});

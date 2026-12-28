@@ -91,3 +91,25 @@ test('ordinary videos decode their first frame before Play is pressed',()=>{
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
  assert.match(html,/<video id="video"[^>]* preload="auto"/,'Chrome reports a clip ready without any drawable frame when only metadata is preloaded');
 });
+test('a newly opened ordinary clip shows its length before playback',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);assert.equal(h.text('time'),'0:00 / 0:00');
+ h.video.opened(20);assert.equal(h.text('time'),'0s / 20s');assert.equal(h.el('seek').value,0);
+ h.context.selectClip(1);await settle();h.video.opened(7);assert.equal(h.text('time'),'0s / 7s');assert.equal(h.video.paused,true);
+});
+test('a video without a stored duration says so and enables seeking only once a duration is known',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);h.video.opened(Infinity);
+ assert.equal(h.el('play').disabled,false);assert.equal(h.el('seek').disabled,true);assert.equal(h.text('time'),'0s / --:--');assert.match(h.text('status'),/does not store its duration/);
+ await h.context.togglePlayback();assert.equal(h.context.seekRelative(5),undefined);assert.equal(h.video.currentTime,0);
+ h.video.time=3;h.video.emit('timeupdate');assert.equal(h.text('time'),'3s / --:--');assert.equal(h.el('seek').value,0);
+ h.video.duration=20;h.video.emit('durationchange');
+ assert.equal(h.el('seek').disabled,false);assert.equal(h.text('time'),'3s / 20s');assert.equal(h.el('seek').value,150);assert.doesNotMatch(h.text('status'),/does not store/);
+ h.context.seekRelative(5);assert.equal(h.video.currentTime,8);
+});
+test('a late duration cannot revive the controls of a clip that failed or is still loading',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);
+ h.video.duration=20;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true,'loading');
+ h.video.videoWidth=0;h.video.opened(Infinity);assert.match(h.text('status'),/No playable video picture/);
+ h.video.duration=20;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/No playable video picture/);
+ h.context.selectClip(1);await settle();h.video.videoWidth=320;h.video.opened(20);h.video.fail();
+ h.video.duration=21;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/could not decode/);
+});
