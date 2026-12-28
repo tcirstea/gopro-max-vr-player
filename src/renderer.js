@@ -209,9 +209,11 @@ export function createRenderer(canvas) {
   canvas.addEventListener('contextmenu',e=>e.preventDefault());
   canvas.addEventListener('auxclick',e=>{if(e.button===1)e.preventDefault();});
   canvas.addEventListener('wheel',e=>{
-    // Firefox can switch to compatibility pixels if deltaY is read first.
-    const {deltaMode,deltaY}=e;
+    // Read deltaY first so Firefox keeps its pixel scaling. Reading deltaMode
+    // first can expose a device-dependent line count and double the zoom step.
+    const deltaY=e.deltaY;
     if(!deltaY)return;
+    const deltaMode=e.deltaMode;
     e.preventDefault();
     const time=e.timeStamp??performance.now();
     if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();

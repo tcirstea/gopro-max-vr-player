@@ -52,9 +52,8 @@ for(const hand of ['right','left'])test(`renderer ${hand} stick stops for 500ms,
  }finally{h.restore();}
 });
 
-test('wheel line/page delta modes zoom like pixel notches; horizontal-only wheel is left alone',()=>{
+test('explicit line and page wheel units are scaled and horizontal-only scroll is left alone',()=>{
  const h=harness();try{
-  // Firefox reports a wheel notch as deltaY 3 in line mode, not ~100 pixels.
   h.wheel(-3,0,{deltaMode:1});assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.12))<1e-10);
   h.renderer.reset();h.wheel(-1,1000,{deltaMode:2});assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.4))<1e-10);
   const before=h.uniforms.fov,event=h.wheel(0,2000,{deltaX:120});
@@ -63,14 +62,22 @@ test('wheel line/page delta modes zoom like pixel notches; horizontal-only wheel
  }finally{h.restore();}
 });
 
-test('Firefox wheel reads the mode first to preserve line units',()=>{
+test('Firefox wheel keeps pixel sensitivity and reaches the 0.4 stop on notch 11',()=>{
  const h=harness();try{
-  // Reading deltaY first locks the event into compatibility pixel units.
-  let mode;
-  h.dispatchWheel({timeStamp:0,preventDefault(){},
-   get deltaMode(){return mode??=1;},
-   get deltaY(){mode??=0;return mode===1?-3:-48;}
-  });
-  assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.12))<1e-10);
+  // One notch in the Firefox 162 Linux report was 114 compatibility pixels
+  // or six lines, depending on which getter was read first on each event.
+  function notch(timeStamp,direction=-1){
+   let mode;
+   h.dispatchWheel({timeStamp,preventDefault(){},
+    get deltaMode(){return mode??=1;},
+    get deltaY(){mode??=0;return direction*(mode===1?6:114);}
+   });
+  }
+  for(let i=1;i<=10;i++){
+   notch(i*50);
+   assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-i*.114))<1e-10,`notch ${i}`);
+  }
+  notch(550);assert.equal(h.uniforms.fov,.4);
+  notch(600,1);assert.ok(Math.abs(h.uniforms.fov-.514)<1e-10);
  }finally{h.restore();}
 });
