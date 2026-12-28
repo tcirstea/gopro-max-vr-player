@@ -86,7 +86,7 @@ export function createPlaylistBrowser({getState, onSelect, onSort, onDirection})
     dialog.scrollTop = scrollTop;
     if (scrollId !== undefined) scrollToClip(scrollId);
   }
-  function close() { dialog.close(); previousFocus?.focus?.(); }
+  function close() { if (!dialog.open) return; dialog.close(); const target = previousFocus; previousFocus = null; target?.focus?.(); }
   function open() {
     if (dialog.open) return;
     const state = getState(); pagination.open(state, pageSize(state));

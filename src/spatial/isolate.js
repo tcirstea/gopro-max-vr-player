@@ -3,6 +3,7 @@ self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', event => {
   const request = event.request;
+  if (request.cache === 'only-if-cached' && request.mode !== 'same-origin') return;
   if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return;
   // Do not add isolation headers to unrelated pages.
   if (request.mode === 'navigate' && !request.url.startsWith(self.registration.scope)) return;

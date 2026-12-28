@@ -53,7 +53,7 @@ export function createNextClipPreloader({prepare=prepareNextClip}={}){
   consider(key,file){
    if(disposed)return;
    if(!key||!file){cancel();return;}
-   if(wanted?.key===key)return;
+   if(wanted?.key===key&&wanted.file===file)return;
    cancel();wanted={key,file};start();
   },
   // Never wait at EOF: use only a fully prepared exact successor. Incomplete,

@@ -11,7 +11,7 @@ function harness(native=true){
  const elements=new Map(),seeks=[],keys={};let callbacks,panelProvider,played=0,paused=0;
  function element(id){if(!elements.has(id))elements.set(id,{textContent:'',hidden:false,disabled:['play','seek'].includes(id),value:0,checked:true,paused:true,currentTime:0,duration:20,handlers:{},addEventListener(name,fn){this.handlers[name]=fn;},canPlayType(){return '';},async play(){this.paused=false;played++;},pause(){this.paused=true;paused++;},load(){},removeAttribute(){},replaceChildren(){}});return elements.get(id);}
  const player={setMuted(){},setVolume(){},playing:false,duration:20,close(){},seek(t){seeks.push(t);},async play(){this.playing=true;played++;},pause(){this.playing=false;paused++;}};
- const context=vm.createContext({installDesktopFullscreenControls,resolvePlaylistSeek,readPlaylistSeekDuration,createNextClipPreloader,shouldPreloadNext,prepareNextClip:async()=>null,installKeyboardControls,createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS,AbortController,createPlaylistBrowser:()=>({render(){},close(){}}),readPlaylistMetadata:async()=>({}),createPlaylistThumbnail:async()=>null,document:{getElementById:element},window:{addEventListener(n,f){keys[n]=f;}},URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},createRenderer:()=>({setSource(){},reset(){},onXRPanelState(fn){panelProvider=fn;}}),demoPanorama:()=>({}),formatTime:n=>`${n}`,inspectFile:async()=>({nativeCandidate:native,brand:'test',tracks:[],videoTracks:[{}]}),createNativePlayer:async(file,options)=>{callbacks=options;return player;}});
+ const context=vm.createContext({installDesktopFullscreenControls,resolvePlaylistSeek,readPlaylistSeekDuration,createNextClipPreloader,shouldPreloadNext,prepareNextClip:async()=>null,installKeyboardControls,createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS,AbortController,createPlaylistBrowser:()=>({render(){},close(){}}),readPlaylistMetadata:async()=>({}),createPlaylistThumbnail:async()=>null,document:{getElementById:element,createElement:()=>({})},window:{addEventListener(n,f){keys[n]=f;}},URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},createRenderer:()=>({setSource(){},reset(){},onXRPanelState(fn){panelProvider=fn;}}),demoPanorama:()=>({}),formatTime:n=>`${n}`,inspectFile:async()=>({nativeCandidate:native,brand:'test',tracks:[],videoTracks:[{}]}),createNativePlayer:async(file,options)=>{callbacks=options;return player;}});
  const source=readFileSync(new URL('../src/app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');vm.runInContext(source,context);
  return {element,context,player,seeks,key(key){const event={key,preventDefault(){}};keys.keydown(event);keys.keyup(event);},get panelState(){return panelProvider();},panelAction:(action,value)=>element('canvas').handlers.xrpanelaction({detail:{action,value}}),get callbacks(){return callbacks;},get played(){return played;},get paused(){return paused;},seek:delta=>element('canvas').handlers.xrseek({detail:delta}),toggle:()=>element('canvas').handlers.xrtoggleplay()};
 }
@@ -63,4 +63,13 @@ for(const native of [true,false])test(`keyboard transport reaches ${native?'nati
  h.key('ArrowRight');h.key('ArrowLeft');
  if(native)assert.deepEqual(h.seeks,[20,15]);else assert.equal(h.element('video').currentTime,15);
  h.element('demo').handlers.click();h.key(' ');h.key('ArrowRight');assert.equal(h.played,1);
+});
+test('VR playlist-select plays the chosen clip without hiding desktop controls',async()=>{
+ const h=harness();const classes=new Set();
+ h.element('viewer').classList={add:n=>classes.add(n),remove:n=>classes.delete(n),toggle:(n,v)=>v?classes.add(n):classes.delete(n),contains:n=>classes.has(n)};
+ await h.context.setPlaylist([{name:'a.360',size:100},{name:'b.360',size:200}]);
+ const secondId=h.context.playlistState().items[1].id;
+ h.panelAction('playlist-select',secondId);await new Promise(r=>setImmediate(r));
+ assert.equal(h.element('filename').textContent,'b.360');
+ assert.equal(classes.has('controls-hidden'),false,'VR selection must keep Exit VR, Reset view and Full screen visible on desktop');
 });

@@ -94,8 +94,21 @@ test('browser thumbnail seeks midpoint and releases its URL/video', async () => 
   await mockedGlobals({document: {createElement(type) { return type === 'video' ? video : {getContext() { return {drawImage() {}}; }}; }}, URL: {createObjectURL() { return 'blob:synthetic'; }, revokeObjectURL() { revoked++; }}}, async () => {
     const image = await createPlaylistThumbnail(file(), {generate: true});
     assert.equal(image.width, 320); assert.equal(image.height, 180); assert.equal(video.currentTime, 10);
-    assert.equal(video.paused, true); assert.equal(video.src, ''); assert.equal(revoked, 1); assert.equal(video.onseeked, null);
+    assert.equal(video.paused, true); assert.equal(video.src, ''); assert.equal(revoked, 1); assert.equal(video.onseeked, null); assert.equal(video.oncanplay, null);
   });
+});
+test('browser thumbnail captures via canplay and captures immediately when not seeking with frame ready', async () => {
+  const canplayVideo = {duration: 0, readyState: 1, seeking: false, videoWidth: 640, videoHeight: 360, pause() {}, removeAttribute() { this.src = ''; },
+    load() { if (this.src) queueMicrotask(() => { this.onloadedmetadata?.(); this.readyState = 3; this.oncanplay?.(); }); }};
+  const immediateVideo = {duration: Infinity, readyState: 2, seeking: false, videoWidth: 640, videoHeight: 360, pause() {}, removeAttribute() { this.src = ''; },
+    load() { if (this.src) queueMicrotask(() => { this.onloadedmetadata?.(); }); }};
+  for (const video of [canplayVideo, immediateVideo]) {
+    let revoked = 0;
+    await mockedGlobals({document: {createElement(type) { return type === 'video' ? video : {getContext() { return {drawImage() {}}; }}; }}, URL: {createObjectURL() { return 'blob:synthetic'; }, revokeObjectURL() { revoked++; }}}, async () => {
+      const image = await createPlaylistThumbnail(file(), {generate: true});
+      assert.equal(image.width, 320); assert.equal(image.height, 180); assert.equal(revoked, 1); assert.equal(video.oncanplay, null);
+    });
+  }
 });
 test('midpoint decoding is opt-in and never allocates media resources by default', async () => {
   await mockedGlobals({document: {createElement() { assert.fail('Generation is disabled'); }}, VideoDecoder: class { constructor() { assert.fail('Generation is disabled'); } }}, async () => {

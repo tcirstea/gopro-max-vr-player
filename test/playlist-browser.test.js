@@ -176,3 +176,14 @@ test('a reordered page keeps its nodes and focus, and drops the nodes that left 
  h.el('playlist-page-next').click();h.el('playlist-page-back').click();assert.notEqual(h.el('playlist-items').children[0],second,'pages off screen hold no canvases');
  delete globalThis.document;
 });
+test('close when already closed does not invoke dialog.close or steal focus back to previousFocus',()=>{
+ const h=harness(3),trigger=h.document.activeElement,other=h.document.createElement();
+ let closes=0;const origClose=h.el('playlist-window').close.bind(h.el('playlist-window'));
+ h.el('playlist-window').close=()=>{closes++;origClose();};
+ h.browser.close();assert.equal(closes,0);
+ h.browser.open();other.focus();h.browser.close();
+ assert.equal(closes,1);assert.equal(h.document.activeElement,trigger);
+ other.focus();h.browser.close();
+ assert.equal(closes,1);assert.equal(h.document.activeElement,other,'repeated close must not steal focus back');
+ delete globalThis.document;
+});

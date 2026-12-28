@@ -33,6 +33,8 @@ function syncAudioPreferences(){
 // `reason` and `fallback` come from the native audio state: why a type is missing or stopped, and
 // whether spatial playback failed in use and switched itself to stereo. Reasons are only ever text.
 function audioReason(state){const reason=String(state?.reason??'').trim().replace(/[.\s]+$/,'');return reason?` Reason: ${reason}.`:'';}
+function supportsAudioMode(audio,mode){return !!audio?.modes?.includes(mode)||(mode==='stereo'&&!!audio?.modes?.includes('mono'));}
+function resumeNativeAudio(){nativePlayer?.resumeAudio?.()?.catch?.(()=>{});}
 function fellBack(state){return !!(state?.available&&state.fallback&&state.mode!=='ambisonic');}
 function audioStatus(state){
  if(!state?.available)return `Audio is unavailable for this clip.${audioReason(state)}`;
@@ -42,7 +44,7 @@ function syncAudioMode(state=nativePlayer?.audioState){
  // After a fallback show the type that is playing. The preference is kept, and choosing the failed type again is a change, which retries it.
  const fallback=fellBack(state),shown=fallback?'stereo':preferences.audioMode,select=$('audio-mode');
  select.hidden=false;if(select.value!==shown)select.value=shown;
- const detail=fallback?` Spatial headphones stopped, so this clip switched to ${state.mode}.${audioReason(state)}${state.modes.includes('ambisonic')?' Choose Spatial headphones again to retry.':''}`:state?.available&&!state.modes.includes(preferences.audioMode)?` Preferred audio type is unavailable here; it is kept for the next compatible clip.${audioReason(state)}`:'';
+ const detail=fallback?` Spatial headphones stopped, so this clip switched to ${state.mode}.${audioReason(state)}${state.modes.includes('ambisonic')?' Choose Spatial headphones again to retry.':''}`:state?.available&&!supportsAudioMode(state,preferences.audioMode)?` Preferred audio type is unavailable here; it is kept for the next compatible clip.${audioReason(state)}`:'';
  const message=state?.available?`Current clip: ${state.mode==='ambisonic'?'spatial headphones':state.mode+' audio'}.${detail}`:nativePlayer?`Audio is unavailable for this clip.${audioReason(state)} Your audio preference is kept.`:'Choose a preference for native MAX clips. Spatial headphones require supported spatial metadata; other clips use stereo when available. Browser-decoded clips use their normal audio.';
  const text=message+(preferences.muted&&(state?.available||!nativePlayer)?' Sound is muted: uncheck Muted to hear it.':''),note=$('audio-mode-note');if(note.textContent!==text)note.textContent=text;
 }
@@ -52,7 +54,7 @@ function applyNativePreferences(player){
  syncAudioPreferences();syncAudioMode(player.audioState);
 }
 
-let renderer,graphicsLost=false,objectURL=null,generation=0,pendingFile=null,pendingBlob=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
+let renderer,graphicsLost=false,objectURL=null,generation=0,pendingFile=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
 let playlist=[],playlistIndex=-1,playWhenReady=false,playlistEpoch=0,playlistVersion=0,playlistSort='added',playlistDescending=false;
 let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0,pageStored=false;
 let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null,browserReady=false;
@@ -62,8 +64,9 @@ function currentPlaybackTime(){return nativePlayer?(nativePlayer.currentTime??na
 function canSeekRelative(){return !!relativeSeek||!$('seek').disabled;}
 function cancelRelativeSeek(restore=false){
  const job=relativeSeek;if(!job)return;
- relativeSeek=null;job.abort.abort();completeMediaReady(false);playbackStatus('');if($('seek').disabled)$('play').disabled=true;
+ relativeSeek=null;preloadResumeAfter=null;job.abort.abort();completeMediaReady(false);playbackStatus('');if($('seek').disabled)$('play').disabled=true;
  if(restore){status('Seeking across the playlist was canceled.');playWhenReady=job.playing;const current=generation;Promise.resolve().then(()=>{if(current===generation&&!relativeSeek&&!mediaOpening&&!$('play').disabled)resumeWhenReady(current);});}
+ updateNextPreload();
 }
 function applySeek(target){
  transportRevision++;cancelPreloadForSeek(target);
@@ -76,7 +79,7 @@ function updateNextPreload(state=latestPlayback){
  latestPlayback=state;
  if(preloadResumeAfter!==null&&state?.playing&&!state.buffering&&!state.preparing&&state.currentTime>=preloadResumeAfter)preloadResumeAfter=null;
  const next=playlist[playlistIndex+1];
- if(!relativeSeek&&preloadResumeAfter===null&&!document.hidden&&!mediaOpening&&next&&state&&shouldPreloadNext(state))nextClipPreload.consider(next.id,next.file);
+ if(!relativeSeek&&preloadResumeAfter===null&&!document.hidden&&!mediaOpening&&!playWhenReady&&!(objectURL&&!browserReady&&(video.paused||video.readyState<2))&&next&&state&&shouldPreloadNext(state))nextClipPreload.consider(next.id,next.file);
  else nextClipPreload.cancel();
 }
 function cancelPreloadForSeek(target){preloadResumeAfter=Number.isFinite(target)?target+.25:Infinity;nextClipPreload.cancel();}
@@ -87,15 +90,15 @@ function isPlaying(){return !!(nativePlayer?.playing||(!video.paused&&objectURL)
 // What the next clip should inherit. A native play() first waits for its audio context, so `playing` alone misses it.
 function playIntent(){return relativeSeek?relativeSeek.playing:isPlaying()||playWhenReady||(!!nativePlayer&&pendingPlayback>0);}
 function schedulePreviews(){
- if(pageStored||relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||isPlaying()||!playlist.length)return;
+ if(!preferences.generateThumbnails||pageStored||relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||playWhenReady||(!!objectURL&&!browserReady)||isPlaying()||!playlist.length)return;
  const epoch=playlistEpoch;
  previewRunning=true;previewAbort=new AbortController();const signal=previewAbort.signal;
  (async()=>{
   try{for(const item of playlist.slice()){
-   if(signal.aborted||epoch!==playlistEpoch||isPlaying()||mediaOpening)break;
+   if(!preferences.generateThumbnails||signal.aborted||epoch!==playlistEpoch||isPlaying()||mediaOpening||playWhenReady||(!!objectURL&&!browserReady))break;
    if(item.thumbnailDone||!item.metadataDone)continue;
    let thumbnail=null;try{thumbnail=await createPlaylistThumbnail(item.file,{signal,generate:preferences.generateThumbnails,metadata:item});}catch{}
-   if(signal.aborted||epoch!==playlistEpoch)break;
+   if(!preferences.generateThumbnails||signal.aborted||epoch!==playlistEpoch)break;
    item.thumbnail=thumbnail;item.thumbnailSource=thumbnail?.thumbnailSource||(thumbnail?'Generated frame':null);item.thumbnailDone=true;playlistVersion++;playlistBrowser.render();
   }}finally{previewRunning=false;previewAbort=null;if(signal.aborted&&!mediaOpening&&!isPlaying())schedulePreviews();}
  })();
@@ -106,7 +109,14 @@ async function enrichPlaylist(epoch){
   try{Object.assign(item,await readPlaylistMetadata(item.file));}catch{}
   if(epoch!==playlistEpoch)return;
   item.metadataDone=true;playlistVersion++;
-  if(playlistSort==='dateTaken'||playlistSort==='fileCreated')sortPlaylist(playlistSort,playlistDescending);else playlistBrowser.render();
+  if(playlistSort==='dateTaken'){
+   const next=sortPlaylistEntries(playlist,playlistSort,playlistDescending);
+   if(next.some((entry,index)=>entry.id!==playlist[index]?.id)){
+    cancelRelativeSeek(true);transportRevision++;
+    const selected=playlist[playlistIndex]?.id;playlist=next;
+    playlistIndex=playlist.findIndex(entry=>entry.id===selected);syncPlaylist();updateNextPreload();
+   }else playlistBrowser.render();
+  }else playlistBrowser.render();
  }
  schedulePreviews();
 }
@@ -117,9 +127,10 @@ function sortPlaylist(key,descending=playlistDescending){
  playlist=sortPlaylistEntries(playlist,key,playlistDescending);
  playlistIndex=playlist.findIndex(item=>item.id===selected);playlistVersion++;syncPlaylist();updateNextPreload();
 }
-function selectPlaylistItem(id){
+function selectPlaylistItem(id,{hideControls=true}={}){
  const index=playlist.findIndex(item=>item.id===id);if(index<0)return;
- playlistBrowser.close();renderer?.hideXRControls?.();$('viewer').classList?.add('controls-hidden');$('canvas').focus?.();fullscreenControls.hide();
+ playlistBrowser.close();renderer?.hideXRControls?.();
+ if(hideControls){$('viewer').classList?.add('controls-hidden');$('canvas').focus?.();fullscreenControls.hide();}
  return selectClip(index,true);
 }
 function syncPlaylist(){
@@ -157,11 +168,11 @@ function pausePlayback(){
  playRequest++;pendingPlayback=0;
  if(nativePlayer)nativePlayer.pause();else video.pause();
 }
-async function startPlayback(current,hint=''){
+async function startPlayback(current,hint='',options){
  const request=++playRequest;
  pendingPlayback=1;stopPreview();
  if(nativePlayer)$('play').textContent='Pause';
- try{if(nativePlayer)await nativePlayer.play();else await video.play();}
+ try{if(nativePlayer)await (options?nativePlayer.play(options):nativePlayer.play());else await video.play();}
  catch(error){if(current===generation&&request===playRequest&&error.name!=='AbortError')problem(`Playback blocked: ${error.message}${hint}`);}
  finally{
   if(current===generation&&request===playRequest){
@@ -173,7 +184,7 @@ async function startPlayback(current,hint=''){
 }
 function resumeWhenReady(current){
  if(!playWhenReady||current!==generation)return;
- playWhenReady=false;return startPlayback(current,'. Press Play to continue.');
+ playWhenReady=false;return startPlayback(current,'. Press Play to continue.',{timeoutMs:1500});
 }
 $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
 $('next').addEventListener('click',()=>selectClip(playlistIndex+1));
@@ -215,7 +226,7 @@ renderer?.onXRPanelState?.(()=>({
 }));
 $('canvas').addEventListener('xrpanelaction',event=>{
  const {action,value}=event.detail||{};
- if(action==='playlist-select')selectPlaylistItem(value);
+ if(action==='playlist-select')selectPlaylistItem(value,{hideControls:false});
  else if(action==='playlist-sort')sortPlaylist(value);
  else if(action==='playlist-direction')sortPlaylist(playlistSort,!playlistDescending);
  else if(action==='play')togglePlayback();
@@ -232,7 +243,7 @@ $('canvas').addEventListener('xrpanelaction',event=>{
 });
 const hasHEVC=video.canPlayType('video/mp4; codecs="hvc1.1.6.L153.B0"');
 $('capabilities').textContent=`This browser: WebGL ${renderer?'available':'unavailable'} · WebCodecs ${'VideoDecoder' in window?'available':'unavailable'} · HEVC media hint: ${hasHEVC||'not reported'}. These hints do not validate native MAX playback.`;
-function clearMedia({preserveFrame=false}={}){nativeTime=0;nativeAdvancing=false;nativePlayer?.close();nativePlayer=null;$('diagnostics-panel').hidden=true;playbackStatus('');$('play').textContent=relativeSeek?.playing?'Pause':'Play';$('muted').disabled=false;syncAudioPreferences();video.pause();video.removeAttribute('src');video.load();if(objectURL)URL.revokeObjectURL(objectURL);objectURL=null;pendingFile=null;pendingBlob=null;$('play').disabled=!relativeSeek;$('seek').disabled=true;$('seek').value=0;$('time').textContent='0:00 / 0:00';if(!preserveFrame){renderer?.setSource(demoPanorama());$('source').textContent='DEMO PANORAMA';$('view-title').textContent='Take a look around';syncViewHelp();}}
+function clearMedia({preserveFrame=false}={}){nativeTime=0;nativeAdvancing=false;nativePlayer?.close();nativePlayer=null;$('diagnostics-panel').hidden=true;playbackStatus('');$('play').textContent=relativeSeek?.playing?'Pause':'Play';$('muted').disabled=false;syncAudioPreferences();video.pause();video.removeAttribute('src');video.load();if(objectURL)URL.revokeObjectURL(objectURL);objectURL=null;pendingFile=null;$('play').disabled=!relativeSeek;$('seek').disabled=true;$('seek').value=0;$('time').textContent='0:00 / 0:00';if(!preserveFrame){renderer?.setSource(demoPanorama());$('source').textContent='DEMO PANORAMA';$('view-title').textContent='Take a look around';syncViewHelp();}}
 async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null,onReady=null,onBrowserPending=null}={}){
  if(graphicsLost){prepared?.close();onReady?.(false);return;}
  completeMediaReady(false);mediaStartTime=initialTime;mediaReadyCallback=onReady;
@@ -245,14 +256,14 @@ async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null
   const preparedMovie=prepared?.movie;prepared=null;
   const player=await createNativePlayer(file,{autoTick:false,preparedMovie,initialTime:initialTime??0,
    onFrames(a,b,options){if(current!==generation)return;renderer.setMaxSources(a,b,options);$('source').textContent='LOCAL MAX · EXPERIMENTAL EAC';$('view-title').textContent='Your point of view';syncViewHelp();},
-   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?'Buffering paired video frames… Playback time is held until frames are ready.':state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
+   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?(state.audio?.available&&(state.audio.contextState==='suspended'||state.audio.contextState==='interrupted')?'Audio device suspended… Press Play or interact to resume.':'Buffering paired video frames… Playback time is held until frames are ready.'):state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
    onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
   });
   if(current!==generation){player.close();return;}nativePlayer=player;seekDurations.set(file,player.duration);$('diagnostics-panel').hidden=false;$('play').disabled=false;$('seek').disabled=false;applyNativePreferences(player);$('muted').disabled=!player.audioState?.available;syncAudioMode(player.audioState);
-  status('Experimental native MAX pipeline opened locally. Press Play. Dual HEVC frames are mapped as EAC; overlap blending is included; native audio is synchronized when supported. Your audio preferences are retained; headphone mode uses verified spatial metadata. Optical-flow seam correction is not implemented. Codec support does not guarantee real-time playback.'+(player.audioState?.available&&!player.audioState.modes.includes(preferences.audioMode)?` Preferred ${preferences.audioMode} audio is unavailable in this clip; using ${player.audioState.mode}.${audioReason(player.audioState)} Your preference is kept for the next compatible clip.`:''));completeMediaReady(true);await resumeWhenReady(current);return;
+  status('Experimental native MAX pipeline opened locally. Press Play. Dual HEVC frames are mapped as EAC; overlap blending is included; native audio is synchronized when supported. Your audio preferences are retained; headphone mode uses verified spatial metadata. Optical-flow seam correction is not implemented. Codec support does not guarantee real-time playback.'+(player.audioState?.available&&!supportsAudioMode(player.audioState,preferences.audioMode)?` Preferred ${preferences.audioMode} audio is unavailable in this clip; using ${player.audioState.mode}.${audioReason(player.audioState)} Your preference is kept for the next compatible clip.`:''));completeMediaReady(true);mediaOpening=false;await resumeWhenReady(current);return;
  }
  if(!info.browserFallback&&!info.videoTracks.length){completeMediaReady(false);playWhenReady=false;problem('No video track found in this container. Use Next to skip this clip.');return;}
- pendingFile=file;pendingBlob=prepared?.blob||null;loadBrowserVideo();onBrowserPending?.();
+ pendingFile=file;loadBrowserVideo(prepared?.blob||null);onBrowserPending?.();
  }catch(error){if(current===generation){completeMediaReady(false);playWhenReady=false;problem(`Cannot open this file: ${error.message}. Use Next to skip this clip.`);}}
  finally{prepared?.close();if(current===generation){mediaOpening=false;schedulePreviews();if(latestPlayback)updateNextPreload();}}
 }
@@ -271,10 +282,10 @@ function syncBrowserVideo(){
  if(video.readyState>=2)renderer?.setSource(video,{projection:'flat'});
  $('source').textContent='LOCAL FLAT VIDEO';$('view-title').textContent='Your video';syncViewHelp(true);
 }
-function loadBrowserVideo(){
+function loadBrowserVideo(blob=null){
  if(!pendingFile)return;
  if(!renderer)throw new Error('WebGL is required for video playback in this viewer.');
- syncBrowserVideo();objectURL=URL.createObjectURL(pendingBlob||pendingFile);pendingBlob=null;browserReady=false;
+ syncBrowserVideo();objectURL=URL.createObjectURL(blob||pendingFile);browserReady=false;
  video.src=objectURL;video.load();status('Loading local video with the browser decoder…');
 }
 function applyMediaStart(){if(mediaStartTime!==null&&Number.isFinite(video.duration)){video.currentTime=Math.max(0,Math.min(video.duration,mediaStartTime));mediaStartTime=null;}}
@@ -293,13 +304,13 @@ function browserStatus(){status(`Video decoded locally: ${video.videoWidth} × $
 // `loadedmetadata` and `loadeddata` can arrive back to back. A start-time seek made in the first drops
 // readyState before the second is delivered, and `loadeddata` never repeats: finish on the next event instead.
 function finishBrowserLoad(){
- if(!objectURL||browserReady||video.readyState<2||(video.currentSrc&&video.currentSrc!==objectURL))return;
+ if(!objectURL||browserReady||video.readyState<2||video.seeking||(video.currentSrc&&video.currentSrc!==objectURL))return;
  browserReady=true;
- if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;problem('No playable video picture found in this file. Use Next to skip this clip.');return;}
- try{applyMediaStart();}catch(error){completeMediaReady(false);problem(`Seeking failed: ${error.message}`);return;}
- if(video.readyState<2){browserReady=false;return;}
+ if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;problem('No playable video picture found in this file. Use Next to skip this clip.');schedulePreviews();return;}
+ try{applyMediaStart();}catch(error){completeMediaReady(false);problem(`Seeking failed: ${error.message}`);schedulePreviews();return;}
+ if(video.readyState<2||video.seeking){browserReady=false;return;}
  syncBrowserVideo();$('play').disabled=false;syncBrowserDuration();browserStatus();
- completeMediaReady(true);resumeWhenReady(generation);
+ completeMediaReady(true);resumeWhenReady(generation);schedulePreviews();
 }
 for(const name of ['loadeddata','seeked','canplay'])video.addEventListener(name,finishBrowserLoad);
 video.addEventListener('durationchange',()=>{
@@ -343,12 +354,12 @@ async function runRelativeSeek(job){
   if(!seekDurations.has(item.file))seekDurations.set(item.file,await readPlaylistSeekDuration(item.file,{signal:job.abort.signal}));
   return seekDurations.get(item.file);
  };
- const openTarget=(index,time)=>new Promise(resolve=>{
+ const openTarget=(index,time,{replan=true}={})=>new Promise(resolve=>{
   let finished=false;const revision=job.revision;
   const done=value=>{if(finished)return;finished=true;job.wake=null;resolve(value);};
   // New seek input may abandon a browser clip while its decoder is loading.
-  job.wake=()=>{mediaReadyCallback=null;done('replan');};
-  selectClip(index,false,false,{initialTime:time,onReady:done,onBrowserPending:()=>{if(active()&&revision!==job.revision)job.wake?.();}});
+  job.wake=replan?()=>{mediaReadyCallback=null;done('replan');}:null;
+  selectClip(index,false,false,{initialTime:time,onReady:done,onBrowserPending:()=>{if(replan&&active()&&revision!==job.revision)job.wake?.();}});
  });
  try{
   while(active()){
@@ -375,25 +386,30 @@ async function runRelativeSeek(job){
   // A failed duration read never leaves the current video. If opening the
   // destination fails, try to return to the original position instead.
   if(playlist[playlistIndex]?.id!==job.items[job.index].id){
-   const restored=await openTarget(job.index,job.time);if(!active())return;
-   if(!restored){cancelRelativeSeek();playWhenReady=false;$('play').textContent='Play';problem(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
+   const restored=await openTarget(job.index,job.time,{replan:false});if(!active())return;
+   if(restored!==true){cancelRelativeSeek();playWhenReady=false;$('play').textContent='Play';problem(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
   }
-  if(!active())return;relativeSeek=null;playWhenReady=job.playing;const current=generation;
+  if(!active())return;relativeSeek=null;preloadResumeAfter=null;playWhenReady=job.playing;const current=generation;
   await resumeWhenReady(current);
-  if(current===generation&&!relativeSeek)problem(`Seeking failed: ${error.message} Kept the original position; use Previous or Next to choose a clip.`);
+  if(current===generation&&!relativeSeek){problem(`Seeking failed: ${error.message} Kept the original position; use Previous or Next to choose a clip.`);updateNextPreload();}
   schedulePreviews();
  }
+}
+function browserBufferedToEnd(){
+ if(!Number.isFinite(video.duration)||video.duration<=0)return false;
+ const ranges=video.buffered;if(!ranges?.length)return false;
+ try{return ranges.end(ranges.length-1)>=video.duration-.25;}catch{return false;}
 }
 for(const name of ['play','pause','ended'])video.addEventListener(name,()=>{if(name==='play')stopPreview();else schedulePreviews();if(name==='pause'&&!video.ended&&!nativePlayer){nextClipPreload.cancel();if(latestPlayback)latestPlayback={...latestPlayback,playing:false};}if(objectURL&&!nativePlayer)$('play').textContent=(relativeSeek?relativeSeek.playing:!video.paused)?'Pause':'Play';});
 video.addEventListener('seeking',()=>{if(objectURL&&!nativePlayer)cancelPreloadForSeek(video.currentTime);});
 for(const name of ['waiting','stalled'])video.addEventListener(name,()=>{if(objectURL&&!nativePlayer){nextClipPreload.cancel();if(latestPlayback)latestPlayback={...latestPlayback,buffering:true};}});
 document.addEventListener?.('visibilitychange',()=>{if(document.hidden)nextClipPreload.cancel();else updateNextPreload();});
 video.addEventListener('ended',()=>{if(objectURL&&!nativePlayer&&video.ended)advancePlaylist(generation);});
-video.addEventListener('timeupdate',()=>{if(!objectURL||nativePlayer)return;if(!video.ended)updateNextPreload({playing:!video.paused,buffering:video.readyState<3||video.seeking,currentTime:video.currentTime,duration:video.duration});syncBrowserTime();});
-$('seek').addEventListener('input',()=>{try{cancelRelativeSeek(true);const duration=nativePlayer?nativePlayer.duration:video.duration;if(!Number.isFinite(duration))return;const target=$('seek').value/1000*duration;applySeek(target);}catch(error){status(`Seeking failed: ${error.message}`);}});video.addEventListener('seeked',()=>renderer?.refresh());
-$('muted').addEventListener('change',()=>{preferences.muted=$('muted').checked;syncAudioPreferences();});
-$('volume').addEventListener('input',()=>{const value=Number($('volume').value);if(Number.isFinite(value)){preferences.volume=Math.max(0,Math.min(1,value));syncAudioPreferences();}});
-$('audio-mode').addEventListener('change',()=>{const mode=$('audio-mode').value;if(!['stereo','ambisonic'].includes(mode))return;preferences.audioMode=mode;if(nativePlayer?.audioState?.modes.includes(mode))nativePlayer.setAudioMode(mode);syncAudioMode();});
+video.addEventListener('timeupdate',()=>{if(!objectURL||nativePlayer)return;if(!video.ended)updateNextPreload({playing:!video.paused,buffering:video.seeking||video.readyState<2||(video.readyState===2&&!browserBufferedToEnd()),currentTime:video.currentTime,duration:video.duration});syncBrowserTime();});
+$('seek').addEventListener('input',()=>{resumeNativeAudio();try{cancelRelativeSeek(true);const duration=nativePlayer?nativePlayer.duration:video.duration;if(!Number.isFinite(duration))return;const target=$('seek').value/1000*duration;applySeek(target);}catch(error){status(`Seeking failed: ${error.message}`);}});video.addEventListener('seeked',()=>renderer?.refresh());
+$('muted').addEventListener('change',()=>{preferences.muted=$('muted').checked;syncAudioPreferences();resumeNativeAudio();});
+$('volume').addEventListener('input',()=>{const value=Number($('volume').value);if(Number.isFinite(value)){preferences.volume=Math.max(0,Math.min(1,value));syncAudioPreferences();}resumeNativeAudio();});
+$('audio-mode').addEventListener('change',()=>{const mode=$('audio-mode').value;if(!['stereo','ambisonic'].includes(mode))return;preferences.audioMode=mode;if(supportsAudioMode(nativePlayer?.audioState,mode))nativePlayer.setAudioMode(mode);syncAudioMode();resumeNativeAudio();});
 $('generate-thumbnails').checked=preferences.generateThumbnails;
 $('generate-thumbnails').addEventListener('change',()=>{
  preferences.generateThumbnails=$('generate-thumbnails').checked;saveGalleryPreference('generateThumbnails',preferences.generateThumbnails);stopPreview();

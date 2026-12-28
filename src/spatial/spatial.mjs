@@ -10,9 +10,10 @@ const views = [document.createElement('canvas'),document.createElement('canvas')
 const contexts = views.map(view => view.getContext('2d', {alpha:false}));
 const AHEAD_SECONDS = 3, START_SECONDS = 2, REFILL_SECONDS = 1;
 const MAX_QUEUE_BYTES = 256 * 1024 ** 2, MAX_PAIRS = 180, BATCH_PAIRS = 6;
-let renderer, worker, selected, queue, pending, done, playing, ready, ended, waiting;
-let diag, requestTime, requested, actualShader;
-let capacity, pairBytes, queuedBytes, firstTime, lastTime, nextDue, sourceFPS, decoded, shown, stalls, decodeMS;
+const CONTEXT_LOST = 'Graphics context lost. Reload this page to restore the viewer.';
+let renderer, worker, selected, queue, pending, done, playing = false, ready = false, ended = false, waiting = false, graphicsLost = false, mediaId = 0;
+let diag, diagMirror = false, requestTime, requested, actualShader;
+let capacity, pairBytes, queuedBytes, firstTime = null, lastTime = null, nextDue = null, sourceFPS = 0, decoded = 0, shown = 0, stalls = 0, decodeMS = 0;
 
 function note(message) {
   const status = $('status');
@@ -57,10 +58,20 @@ function display(pair) {
 }
 function load(file, autoplay = false) {
   if (!renderer) return;
+  if (graphicsLost) { fail(CONTEXT_LOST); return; }
   selected = file;
   stopWorker();
-  const settings = {width:Number(size.value),threads:isolated ? Number(threads.value) : 1,shader:shader.checked,mirror:mirror.checked};
-  diag = createPlaybackDiagnostics(settings);
+  mediaId++;
+  diagMirror = mirror.checked;
+  const settings = {width:Number(size.value),threads:isolated ? Number(threads.value) : 1,shader:shader.checked,mirror:diagMirror};
+  const nextDiag = createPlaybackDiagnostics(settings);
+  const rawSnapshot = nextDiag.snapshot.bind(nextDiag);
+  nextDiag.snapshot = () => {
+    const data = rawSnapshot();
+    if (data?.configuration) data.configuration.mirror = diagMirror;
+    return data;
+  };
+  diag = nextDiag;
   actualShader = null;
   queue = [];
   capacity = 1;
@@ -191,8 +202,16 @@ try {
   for (const view of views) { view.width = 16; view.height = 9; }
   renderer.setStereoFlatSources(...views);
   renderer.onBeforeRender(tick);
+  canvas.addEventListener('xrmirrorchange', ({detail}) => {
+    if (!detail) return;
+    mirror.checked = Boolean(detail.enabled);
+    diagMirror = mirror.checked;
+    $('viewer')?.classList?.toggle('xr-mirror-active', Boolean(detail.active));
+  });
+  canvas.addEventListener('xrmirrorerror', ({detail}) => note(detail));
   renderer.setDesktopMirror(mirror.checked);
-  renderer.onXRPanelState(() => ({playing, canPlay:ready, duration:lastTime == null ? 0 : lastTime-firstTime}));
+  renderer.setStereoDesktopEye($('eye').value);
+  renderer.onXRPanelState(() => ({mediaId, playing, advancing: playing && nextDue !== null, canPlay: ready, duration: lastTime == null ? 0 : lastTime-firstTime}));
   $('open').onclick = () => $('file').click();
   $('file').onchange = () => {
     const file = $('file').files[0];
@@ -228,6 +247,12 @@ try {
   canvas.addEventListener('xrpanelaction', ({detail}) => { if (detail.action === 'play') toggle(); });
   canvas.addEventListener('xrerror', ({detail}) => note(detail));
   canvas.addEventListener('rendererror', ({detail}) => fail(detail));
+  canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    graphicsLost = true;
+    $('open').disabled = true;
+    fail(CONTEXT_LOST);
+  });
   document.addEventListener('keydown', e => {
     if (e.code === 'Space' && (e.target === canvas || e.target === document.body)) {
       e.preventDefault();

@@ -54,15 +54,16 @@ test('lab reports a failed diagnostics save instead of throwing',t=>{
  h.page.diagnostics.onclick();
  assert.match(h.status(),/Could not save the local diagnostics report/);
 });
-test('isolation service worker passes null-body statuses through and adds headers otherwise',async()=>{
+test('isolation service worker passes null-body statuses through, ignores only-if-cached non-same-origin, and adds headers otherwise',async()=>{
  const handlers={};
  const self={addEventListener:(name,fn)=>handlers[name]=fn,location:{origin:'https://lab.test'},registration:{scope:'https://lab.test/src/spatial/'},skipWaiting(){},clients:{claim(){}}};
  let upstream;
  vm.runInNewContext(read('isolate.js'),{self,URL,Headers,Response,fetch:async()=>upstream});
- const dispatch=async()=>{
-  const event={request:{method:'GET',mode:'cors',url:'https://lab.test/src/spatial/spatial.mjs'},result:null,respondWith(promise){this.result=promise;}};
+ const dispatch=async(overrides={})=>{
+  const event={request:{method:'GET',mode:'cors',cache:'default',url:'https://lab.test/src/spatial/spatial.mjs',...overrides},result:null,respondWith(promise){this.result=promise;}};
   handlers.fetch(event);return event.result;
  };
+ assert.equal(await dispatch({cache:'only-if-cached',mode:'no-cors'}),null,'only-if-cached cross-mode request must be bypassed');
  upstream={type:'basic',status:304,headers:new Headers(),body:new ReadableStream()};
  assert.equal(await dispatch(),upstream,'304 cannot be rebuilt with a body stream');
  upstream=new Response('ok',{status:200});
@@ -70,4 +71,49 @@ test('isolation service worker passes null-body statuses through and adds header
  assert.equal(isolated.headers.get('Cross-Origin-Embedder-Policy'),'require-corp');
  assert.equal(isolated.headers.get('Cross-Origin-Opener-Policy'),'same-origin');
  assert.equal(await isolated.text(),'ok');
+});
+test('lab preserves diagnostics after context loss, syncs mirror/eye state, and reports panel advancing and mediaId',t=>{
+ const source=read('spatial.mjs').replace(/^import .*;\n/gm,'').replaceAll('import.meta.url',"'https://lab.test/src/spatial/spatial.mjs'");
+ const element=(id,extra={})=>{
+  const names=new Set();
+  return Object.assign(new EventTarget(),{id,value:'',checked:false,hidden:false,disabled:false,textContent:'',files:[],
+   classList:{toggle:(n,v)=>v?names.add(n):names.delete(n),contains:n=>names.has(n)}},extra);
+ };
+ let panelState,beforeRender,desktopEye,downloaded=[];const workers=[];
+ const context2d=new Proxy({},{get:()=>()=>{}});
+ const page=Object.fromEntries([...read('index.html').matchAll(/ id="([^"]+)"/g)].map(([,id])=>[id,element(id)]));
+ page.viewer=element('viewer');page.size.value='960';page.eye.value='right';page.mirror.checked=true;page.vr.disabled=page.play.disabled=true;
+ const globals={document:Object.assign(new EventTarget(),{hidden:false,body:{},getElementById:id=>page[id]??null,createElement:()=>({getContext:()=>context2d})}),window:new EventTarget(),navigator:{},
+  ImageData:class{},Worker:class{constructor(){this.sent=[];workers.push(this);}postMessage(m){this.sent.push(m);}terminate(){this.terminated=true;}emit(data){this.onmessage({data});}}};
+ const saved=Object.fromEntries(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+ t.after(()=>{for(const k of Object.keys(globals)){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}});
+ for(const [k,value] of Object.entries(globals))Object.defineProperty(globalThis,k,{value,configurable:true,writable:true});
+ const mockRenderer={setStereoFlatSources(){},setStereoFlatYUV(){},onBeforeRender(fn){beforeRender=fn;},setDesktopMirror(){},setStereoDesktopEye(v){desktopEye=v;},onXRPanelState(fn){panelState=fn;},reset(){}};
+ vm.runInThisContext(`(({createRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics})=>{${source}\n})`)({createRenderer:()=>mockRenderer,createPlaybackDiagnostics,downloadPlaybackDiagnostics(d){downloaded.push(d);}});
+ assert.equal(desktopEye,'right','initial desktop eye dropdown value is synced');
+ const initialId=panelState().mediaId;assert.equal(panelState().advancing,false);
+ page.file.files=[{name:'a.mov'}];page.file.onchange();const firstId=panelState().mediaId;assert.ok(firstId>initialId);
+ page.diagnostics.onclick();const firstDiag=downloaded.at(-1);assert.equal(firstDiag.snapshot().configuration.mirror,true);
+ // Mirror change and error sync mirror.checked, diag snapshot, #viewer.xr-mirror-active and status
+ page.view.dispatchEvent(new CustomEvent('xrmirrorchange',{detail:{enabled:true,active:true}}));
+ assert.equal(page.viewer.classList.contains('xr-mirror-active'),true);
+ page.view.dispatchEvent(new CustomEvent('xrmirrorchange',{detail:{enabled:false,active:false}}));
+ page.view.dispatchEvent(new CustomEvent('xrmirrorerror',{detail:'Desktop mirror stopped.'}));
+ assert.equal(page.mirror.checked,false);assert.equal(page.viewer.classList.contains('xr-mirror-active'),false);
+ assert.equal(firstDiag.snapshot().configuration.mirror,false);assert.equal(page.status.textContent,'Desktop mirror stopped.');
+ // Panel advancing stays false while buffering and becomes true once nextDue is armed
+ const worker=workers.at(-1);
+ worker.emit({type:'opened',fps:30});
+ const eye=new ArrayBuffer(16*9*4);
+ worker.emit({type:'frames',ended:true,milliseconds:10,list:[{time:0,width:16,height:9,eyes:[eye,eye.slice(0)]}]});
+ page.play.onclick();assert.equal(panelState().playing,true);assert.equal(panelState().advancing,false);
+ beforeRender(0,false);assert.equal(panelState().advancing,true);
+ // Reloading increments mediaId monotonically
+ page.file.files=[{name:'b.mov'}];page.file.onchange();assert.ok(panelState().mediaId>firstId);
+ page.diagnostics.onclick();const beforeLossDiag=downloaded.at(-1);
+ // Context loss disables #open and load() preserves existing diag
+ page.view.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+ assert.equal(page.open.disabled,true);
+ page.file.files=[{name:'c.mov'}];page.file.onchange();
+ page.diagnostics.onclick();assert.equal(downloaded.at(-1),beforeLossDiag,'load() after graphicsLost must not overwrite diag');
 });

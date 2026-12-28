@@ -133,3 +133,8 @@ test('reload starts muted at full volume with stereo despite restored form contr
  await h.open('one');assert.equal(h.players[0].muted,true);assert.equal(h.players[0].volume,1);
  assert.equal(h.players[0].audioState.mode,'stereo');
 });
+test('crosshair is centered with transform and disabled file input styles its label',()=>{
+ const css=readFileSync(new URL('../src/style.css',import.meta.url),'utf8');
+ assert.match(css,/\.crosshair\{[^}]*transform:translate\(-50%,-50%\)/);
+ assert.match(css,/\.actions:has\(#file:disabled\) \.primary\{opacity:\.45;cursor:not-allowed\}/);
+});

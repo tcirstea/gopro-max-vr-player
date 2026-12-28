@@ -22,6 +22,13 @@ test('exact ready successor is transferred once and never disposed by its former
  cache.consider('next',file);cache.consider('next',file);await settle();
  assert.equal(calls.length,1);assert.equal(cache.take('next',file),value);cache.close();assert.equal(value.closed,0);assert.equal(cache.take('next',file),null);value.close();
 });
+test('consider replaces a staged payload when the same key refers to a different file',async()=>{
+ const first=payload(),second=payload(),fileA={},fileB={};
+ const cache=createNextClipPreloader({prepare:async f=>f===fileA?first:second});
+ cache.consider('same',fileA);await settle();
+ cache.consider('same',fileB);await settle();
+ assert.equal(first.closed,1);assert.equal(cache.take('same',fileB),second);second.close();cache.close();
+});
 test('a wrong identity, cancellation, close and queue reorder discard staged resources',async()=>{
  for(const mode of ['file','key','cancel','close','reorder']){
   const value=payload(),file={},cache=createNextClipPreloader({prepare:async()=>value});cache.consider('a',file);await settle();
