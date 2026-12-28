@@ -1,0 +1,93 @@
+import {resolvePlaylistSeek} from '../src/playlist-seek.js';
+import {createNextClipPreloader,shouldPreloadNext} from '../src/next-clip-preload.js';
+import {installKeyboardControls} from '../src/keyboard-controls.js';
+import {createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS} from '../src/playlist-model.js';
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+const source=readFileSync(new URL('../src/app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+class Element{
+ constructor(id){this.id=id;this.textContent='';this.hidden=false;this.disabled=['play','seek'].includes(id);this.value=0;this.checked=true;this.handlers={};
+  const names=new Set();this.classList={add:n=>names.add(n),remove:n=>names.delete(n),toggle:(n,v)=>v?names.add(n):names.delete(n),contains:n=>names.has(n)};}
+ addEventListener(name,fn){(this.handlers[name]??=[]).push(fn);}
+ emit(name,extra={}){for(const fn of this.handlers[name]||[])fn({target:this,...extra});}
+ focus(){this.focused=(this.focused||0)+1;}
+ replaceChildren(...children){this.children=children;}
+}
+// Follows the media-element rules these tests depend on: a seek drops readyState until its frame
+// is decoded, `loadeddata` is delivered once per load, and play() at the end restarts from zero.
+class Video extends Element{
+ constructor(){super('video');this.paused=true;this.readyState=0;this.duration=NaN;this.time=0;this.videoWidth=320;this.videoHeight=180;this.plays=0;this.playResult=()=>Promise.resolve();}
+ canPlayType(){return '';}removeAttribute(){}
+ get ended(){return this.readyState>0&&this.time>=this.duration;}
+ get currentTime(){return this.time;}
+ set currentTime(value){this.time=Math.min(value,Number.isNaN(this.duration)?0:this.duration);this.seeking=true;if(this.readyState>1)this.readyState=1;this.emit('seeking');}
+ load(){this.readyState=0;this.duration=NaN;this.time=0;this.seeking=false;this.error=null;}
+ play(){this.plays++;if(this.ended)this.time=0;if(this.paused){this.paused=false;this.emit('play');}return this.playResult();}
+ pause(){if(!this.paused){this.paused=true;this.emit('pause');}}
+ // Both events are already queued when the first handler runs, as in Chrome with local files.
+ opened(duration=20){this.duration=duration;this.readyState=4;this.emit('loadedmetadata');this.emit('loadeddata');this.emit('canplay');}
+ seekDone(){this.seeking=false;this.readyState=4;this.emit('seeked');this.emit('canplay');}
+ fail(){this.error={code:4};this.emit('error');}
+}
+function setup({inspect,readDuration=async()=>20,native}={}){
+ const elements=new Map(),players=[],windows={},revoked=[],reveals={count:0},previews=[];let urls=0,prepared=0;
+ const el=id=>{if(!elements.has(id))elements.set(id,id==='video'?new Video():new Element(id));return elements.get(id);};
+ const createNativePlayer=async(file,options)=>{
+  const player={file,options,playing:false,currentTime:options.initialTime,duration:file.duration||20,modes:[],seeks:[],audioState:{available:true,modes:['stereo','ambisonic'],mode:'stereo'},
+   notify(extra={}){options.onState({playing:this.playing,buffering:false,preparing:false,currentTime:this.currentTime,duration:this.duration,audio:this.audioState,...extra});},
+   setMuted(v){this.muted=v;},setVolume(){},setAudioMode(mode){this.modes.push(mode);this.audioState={...this.audioState,mode};},getDiagnostics(){return {};},
+   play(){this.playing=true;this.notify();return Promise.resolve();},pause(){this.playing=false;this.notify();},seek(t){this.seeks.push(t);this.currentTime=t;},close(){this.closed=true;}};
+  native?.(player);players.push(player);return player;
+ };
+ const context=vm.createContext({resolvePlaylistSeek,createNextClipPreloader,shouldPreloadNext,installKeyboardControls,createPlaylistEntries,sortPlaylistEntries,PLAYLIST_SORTS,AbortController,createNativePlayer,
+  installDesktopFullscreenControls:()=>({reveal(){reveals.count++;},hide(){},dispose(){}}),readPlaylistSeekDuration:readDuration,prepareNextClip:async()=>{prepared++;return null;},
+  createPlaylistBrowser:()=>({render(){},close(){}}),readPlaylistMetadata:async()=>({}),createPlaylistThumbnail:async(file,options)=>{previews.push({file,...options});return null;},
+  document:{getElementById:el,createElement:()=>({})},window:{addEventListener:(name,fn)=>(windows[name]??=[]).push(fn)},
+  URL:{createObjectURL:()=>`blob:${++urls}`,revokeObjectURL:url=>revoked.push(url)},
+  createRenderer:()=>({setSource(){},setMaxSources(){},refresh(){},hideXRControls(){}}),demoPanorama:()=>({}),formatTime:n=>`${Math.floor(n)}s`,
+  inspectFile:inspect||(async file=>({nativeCandidate:/\.360$/.test(file.name),tracks:[],videoTracks:[{}]}))});
+ vm.runInContext(source,context);
+ const send=(name,event)=>{for(const fn of windows[name]||[])fn(event);};
+ return {context,el,video:el('video'),players,revoked,reveals,previews,send,text:id=>el(id).textContent,get prepared(){return prepared;}};
+}
+const clips=['one.mp4','two.mp4','three.mp4'].map((name,i)=>({name,size:100+i}));
+const natives=['one.360','two.360','three.360'].map((name,i)=>({name,size:100+i}));
+/** Open a queue of ordinary clips with the first one ready and at `time`. */
+async function openAt(h,files,time,{playing=false}={}){
+ await h.context.setPlaylist(files);h.video.opened();if(playing)await h.context.togglePlayback();
+ h.video.currentTime=time;h.video.seekDone();await settle();h.video.plays=0;
+}
+
+for(const [direction,from,delta,expected] of [['next',18,5,3],['previous',2,-5,17]])for(const playing of [false,true])
+test(`seeking into the ${direction} ordinary clip finishes after its start seek drops readyState (${playing?'playing':'paused'})`,async()=>{
+ const h=setup(),files=direction==='next'?clips:[clips[1],clips[0]];
+ await openAt(h,files,18);if(direction==='previous'){h.context.selectClip(1,false);await settle();h.video.opened();h.video.currentTime=from;h.video.seekDone();}
+ if(playing)await h.context.togglePlayback();h.video.plays=0;
+ let resolved=false;h.context.seekRelative(delta).then(()=>resolved=true);await settle();
+ h.video.opened();await settle();
+ assert.equal(h.video.readyState,1);assert.equal(resolved,false,'not ready while the start-time frame is still decoding');
+ h.video.seekDone();await settle();
+ assert.equal(resolved,true);assert.equal(h.video.currentTime,expected);assert.equal(h.el('seek').disabled,false);assert.equal(h.el('play').disabled,false);
+ assert.match(h.text('status'),/^Seeked to/);assert.equal(h.video.plays,playing?1:0);assert.equal(h.video.paused,!playing);
+});
+test('later seeks and canplay events do not reopen an ordinary clip or restart playback',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);h.video.opened();const status=h.text('status');
+ h.el('status').textContent='changed';h.video.currentTime=5;h.video.seekDone();await settle();
+ assert.equal(h.text('status'),'changed');assert.equal(h.video.plays,0);
+ await h.context.selectClip(1,true);assert.match(h.text('status'),/Loading local video/);h.video.opened();await settle();
+ assert.equal(h.text('status'),status);assert.equal(h.video.plays,1,'the next source gets its own readiness');
+});
+test('seeking past the end of the playlist stops on the last ordinary clip instead of replaying it',async()=>{
+ const h=setup();await openAt(h,clips.slice(0,2),18,{playing:true});
+ const seeking=h.context.seekRelative(60);await settle();assert.equal(h.text('play'),'Pause');
+ h.video.opened();h.video.seekDone();await seeking;await settle();
+ assert.equal(h.text('playlist-position'),'2 / 2');assert.equal(h.video.currentTime,20);assert.equal(h.video.plays,0);assert.equal(h.video.paused,true);assert.equal(h.text('play'),'Play');
+ await h.context.togglePlayback();assert.equal(h.video.currentTime,0,'Play still replays the last clip on request');assert.equal(h.text('play'),'Pause');
+});
+test('ordinary videos decode their first frame before Play is pressed',()=>{
+ const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+ assert.match(html,/<video id="video"[^>]* preload="auto"/,'Chrome reports a clip ready without any drawable frame when only metadata is preloaded');
+});

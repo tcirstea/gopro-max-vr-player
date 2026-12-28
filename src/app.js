@@ -39,7 +39,7 @@ function applyNativePreferences(player){
 let renderer,objectURL=null,generation=0,pendingFile=null,pendingBlob=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
 let playlist=[],playlistIndex=-1,playWhenReady=false,playlistEpoch=0,playlistVersion=0,playlistSort='added',playlistDescending=false;
 let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0;
-let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null;
+let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null,browserReady=false;
 const seekDurations=new WeakMap();
 function completeMediaReady(ready){const callback=mediaReadyCallback;mediaReadyCallback=null;callback?.(ready);}
 function currentPlaybackTime(){return nativePlayer?(nativePlayer.currentTime??nativeTime):video.currentTime;}
@@ -237,12 +237,25 @@ function syncBrowserVideo(){
 function loadBrowserVideo(){
  if(!pendingFile)return;
  if(!renderer)throw new Error('WebGL is required for video playback in this viewer.');
- syncBrowserVideo();objectURL=URL.createObjectURL(pendingBlob||pendingFile);pendingBlob=null;
+ syncBrowserVideo();objectURL=URL.createObjectURL(pendingBlob||pendingFile);pendingBlob=null;browserReady=false;
  video.src=objectURL;video.load();status('Loading local video with the browser decoder…');
 }
 function applyMediaStart(){if(mediaStartTime!==null&&Number.isFinite(video.duration)){video.currentTime=Math.max(0,Math.min(video.duration,mediaStartTime));mediaStartTime=null;}}
 video.addEventListener('loadedmetadata',()=>{if(objectURL){try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);}}});
-video.addEventListener('loadeddata',()=>{if(!objectURL||video.readyState<2||(video.currentSrc&&video.currentSrc!==objectURL))return;if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;status('No playable video picture found in this file. Use Next to skip this clip.');return;}try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);return;}if(pendingFile&&Number.isFinite(video.duration))seekDurations.set(pendingFile,video.duration);syncBrowserVideo();$('play').disabled=false;$('seek').disabled=false;status(`Video decoded locally: ${video.videoWidth} × ${video.videoHeight}. Flat 2D playback. Browser-video 360 projections are not supported.`);completeMediaReady(true);resumeWhenReady(generation);});
+// `loadedmetadata` and `loadeddata` can arrive back to back. A start-time seek made in the first drops
+// readyState before the second is delivered, and `loadeddata` never repeats: finish on the next event instead.
+function finishBrowserLoad(){
+ if(!objectURL||browserReady||video.readyState<2||(video.currentSrc&&video.currentSrc!==objectURL))return;
+ browserReady=true;
+ if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;status('No playable video picture found in this file. Use Next to skip this clip.');return;}
+ try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);return;}
+ if(video.readyState<2){browserReady=false;return;}
+ if(pendingFile&&Number.isFinite(video.duration))seekDurations.set(pendingFile,video.duration);
+ syncBrowserVideo();$('play').disabled=false;$('seek').disabled=false;
+ status(`Video decoded locally: ${video.videoWidth} × ${video.videoHeight}. Flat 2D playback. Browser-video 360 projections are not supported.`);
+ completeMediaReady(true);resumeWhenReady(generation);
+}
+for(const name of ['loadeddata','seeked','canplay'])video.addEventListener(name,finishBrowserLoad);
 video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;status('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
 async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){if(current===generation)status(`Playback blocked: ${error.message}`);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
 $('play').addEventListener('click',togglePlayback);
@@ -297,7 +310,9 @@ async function runRelativeSeek(job){
    }
    if(Math.abs(currentPlaybackTime()-target.time)>.000001)applySeek(target.time);
    else cancelPreloadForSeek(target.time);
-   relativeSeek=null;playWhenReady=job.playing;playbackStatus('');status(`Seeked to ${formatTime(target.time)} in clip ${target.index+1} of ${job.items.length}.`);
+   // Only the end of the playlist resolves to a clip's exact end. play() there would restart a browser video from zero.
+   const atEnd=!nativePlayer&&target.time>=target.duration;
+   relativeSeek=null;playWhenReady=job.playing&&!atEnd;if(atEnd)$('play').textContent='Play';playbackStatus('');status(`Seeked to ${formatTime(target.time)} in clip ${target.index+1} of ${job.items.length}.`);
    await resumeWhenReady(generation);schedulePreviews();return;
   }
  }catch(error){
