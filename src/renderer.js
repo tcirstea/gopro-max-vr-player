@@ -208,10 +208,17 @@ export function createRenderer(canvas) {
   document.addEventListener?.('visibilitychange',()=>{if(document.hidden){endPointer();clearMirror();}});
   canvas.addEventListener('contextmenu',e=>e.preventDefault());
   canvas.addEventListener('auxclick',e=>{if(e.button===1)e.preventDefault();});
-  canvas.addEventListener('wheel',e=>{if(!e.deltaY)return;e.preventDefault();const time=e.timeStamp??performance.now();if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();lastWheelTime=time;
-    // deltaMode 1/2 report lines/pages (Firefox wheel notches are deltaY 3),
-    // not pixels; normalize so one notch zooms alike across browsers.
-    zoom(e.deltaY*(e.deltaMode===1?40:e.deltaMode===2?400:1),time);},{passive:false});
+  canvas.addEventListener('wheel',e=>{
+    // Firefox can switch to compatibility pixels if deltaY is read first.
+    const {deltaMode,deltaY}=e;
+    if(!deltaY)return;
+    e.preventDefault();
+    const time=e.timeStamp??performance.now();
+    if(lastWheelTime===null||time-lastWheelTime>=150)zoomDetents.release();
+    lastWheelTime=time;
+    // Normalize lines and pages to pixels before applying zoom detents.
+    zoom(deltaY*(deltaMode===1?40:deltaMode===2?400:1),time);
+  },{passive:false});
   canvas.addEventListener('keydown',e=>{if(e.defaultPrevented||e.isComposing||e.altKey||e.ctrlKey||e.metaKey||!['ArrowUp','ArrowDown','+','=','-'].includes(e.key)||(mode===2&&(e.key==='ArrowUp'||e.key==='ArrowDown')))return;e.preventDefault();if(mode!==2)pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.key==='ArrowUp'?.1:e.key==='ArrowDown'?-.1:0)));const delta=e.key==='-'?100:['+','='].includes(e.key)?-100:0;if(delta)zoom(delta,e.timeStamp??performance.now());});
   canvas.addEventListener('keyup',e=>{if(['+','=','-'].includes(e.key))zoomDetents.release();});
   canvas.addEventListener('webglcontextlost',()=>{contextLost=true;mirrorPainted=false;reportLoss();
@@ -310,8 +317,10 @@ export function createRenderer(canvas) {
           try{await gl.makeXRCompatible();}finally{requireContext();}
           if(ended)return;
           const ref=await next.requestReferenceSpace('local');
-          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           if(ended)return;
+          // The loss handler can only end a session once setup has finished.
+          requireContext();
+          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           next.updateRenderState({baseLayer:new XRWebGLLayer(next,gl)});
           referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);resetHeading=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
           if(desktopMirror)mirrorChanged();
@@ -332,9 +341,13 @@ export function createRenderer(canvas) {
   };
   const vr=document.getElementById('vr');if(vr){
     let supported=true,busy=false,checks=0;
-    // During a session this is the Exit VR button: never disable it for lack of support.
-    const syncButton=()=>{vr.textContent=session?'Exit VR':'Enter VR';vr.disabled=busy||!!xrTransition||isLost()||(!supported&&!session);
-      vr.title=isLost()?'Graphics context lost. Reload this page to restore the viewer.':session?'Exit immersive headset view':supported?'Enter immersive headset view':'No immersive VR device detected';};
+    // Preserve manual exit if headset support changes or automatic exit fails.
+    const syncButton=()=>{
+      const lost=isLost();
+      vr.textContent=session?'Exit VR':'Enter VR';
+      vr.disabled=busy||!!xrTransition||(!session&&(lost||!supported));
+      vr.title=session?'Exit immersive headset view':lost?CONTEXT_LOST:supported?'Enter immersive headset view':'No immersive VR device detected';
+    };
     vrButtonSync=syncButton;
     async function checkSupport(){
       const check=++checks;

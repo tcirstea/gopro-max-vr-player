@@ -392,3 +392,13 @@ Parallel review of audio, playback/decoders/playlist, VR/rendering/UI, and robus
 - **Robustness/security/app glue.** Reload starts muted at full volume in stereo even if the browser restores form state; empty telemetry `mdhd`/`elst` boxes report fixed reasons instead of a raw DataView error in saved diagnostics; a canceled stabilization packet read no longer fails a different waiting packet; spatial-lab module/CSS URLs are all cache-versioned, its service worker passes null-body statuses through, non-finite fps is rejected, and diagnostics-save failure is reported instead of thrown.
 
 Known issues left for later: no touch pinch zoom; no video-decoder stall watchdog; spatial-lab page has no CSP yet (needs real-browser verification of the WASM/worker policy); transport panel still repaints every frame while visible; panel auto-hide can fire soon after resuming from pause.
+
+## Pending prefetch, wheel zoom and VR exit (2026-12-28)
+
+All 536 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --check` passed.
+
+- Two readers joined a pending prefetch before it failed. They shared one retry, received the correct sample bytes on success and both saw the error on a second failure. Canceling the last reader before the retry started left the chunk idle until another reader needed it.
+- Offline playback with original MAX files used real file reads, mocked Web Audio and simulated decoders. Separate runs injected a transient failure while stabilization, spatial audio or video was waiting for the chunk. Each run retried once and reached the end, retaining stabilization and spatial audio when enabled. Without injected failures, scheduled spatial samples matched FFmpeg and repeated audio mode switches preserved the playback clock.
+- A simulated wheel event changed units depending on which property the handler read first. Zoom retained the intended line sensitivity. In mocked WebXR sessions, losing the graphics context while waiting for a reference space stopped layer setup. If automatic exit failed during playback, **Exit VR** remained available for a manual retry.
+
+Real browser wheel input, headset sessions and headphone listening remain unverified in this pass.

@@ -11,7 +11,10 @@ function harness(hand='right'){
  const globals={requestAnimationFrame:f=>windowFrame=f,document:{getElementById:()=>null},navigator:{xr:{requestSession:async()=>session}},XRWebGLLayer:class{getViewport(){return {x:0,y:0,width:400,height:300};}}};
  for(const [k,v]of Object.entries(globals))Object.defineProperty(globalThis,k,{value:v,writable:true,configurable:true});
  const renderer=createRenderer(canvas),matrix=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],frame={getViewerPose:()=>({transform:{matrix},views:[{projectionMatrix:matrix,transform:{matrix}}]})};
- return {renderer,source,uniforms,wheel(deltaY,timeStamp,extra={}){const event={deltaY,timeStamp,prevented:false,preventDefault(){this.prevented=true;},...extra};events.wheel(event);windowFrame(timeStamp);return event;},key(key,timeStamp){events.keydown({key,timeStamp,preventDefault(){}});windowFrame(timeStamp);},release(){events.keyup({key:'+'});},tick:t=>xrFrame(t,frame),restore(){for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}}};
+ function dispatchWheel(event){events.wheel(event);windowFrame(event.timeStamp);return event;}
+ return {renderer,source,uniforms,dispatchWheel,
+  wheel(deltaY,timeStamp,extra={}){return dispatchWheel({deltaY,timeStamp,prevented:false,preventDefault(){this.prevented=true;},...extra});},
+  key(key,timeStamp){events.keydown({key,timeStamp,preventDefault(){}});windowFrame(timeStamp);},release(){events.keyup({key:'+'});},tick:t=>xrFrame(t,frame),restore(){for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}}};
 }
 test('renderer wheel detents pause at old bounds/default and continue to expanded hard limits',()=>{
  const h=harness();try{
@@ -57,5 +60,17 @@ test('wheel line/page delta modes zoom like pixel notches; horizontal-only wheel
   const before=h.uniforms.fov,event=h.wheel(0,2000,{deltaX:120});
   assert.equal(event.prevented,false,'horizontal scroll/gesture is not consumed');
   assert.equal(h.uniforms.fov,before);
+ }finally{h.restore();}
+});
+
+test('Firefox wheel reads the mode first to preserve line units',()=>{
+ const h=harness();try{
+  // Reading deltaY first locks the event into compatibility pixel units.
+  let mode;
+  h.dispatchWheel({timeStamp:0,preventDefault(){},
+   get deltaMode(){return mode??=1;},
+   get deltaY(){mode??=0;return mode===1?-3:-48;}
+  });
+  assert.ok(Math.abs(h.uniforms.fov-(Math.PI/2-.12))<1e-10);
  }finally{h.restore();}
 });
