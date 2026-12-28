@@ -113,3 +113,34 @@ test('a late duration cannot revive the controls of a clip that failed or is sti
  h.context.selectClip(1);await settle();h.video.videoWidth=320;h.video.opened(20);h.video.fail();
  h.video.duration=21;h.video.emit('durationchange');assert.equal(h.el('seek').disabled,true);assert.match(h.text('status'),/could not decode/);
 });
+
+/** Pick a clip as the playlist windows do, which hides the controls. */
+const pick=(h,index)=>h.context.selectPlaylistItem(h.context.playlistState().items[index].id);
+const hidden=h=>h.el('viewer').classList.contains('controls-hidden');
+for(const [name,files,options,fail] of [
+ ['cannot be inspected',clips,{inspect:async file=>{if(file===clips[1])throw Error('bad file');return {tracks:[],videoTracks:[{}]};}},()=>{}],
+ ['has no video track',clips,{inspect:async file=>({tracks:[],videoTracks:file===clips[1]?[]:[{}]})},()=>{}],
+ ['cannot be decoded by the browser',clips,{},h=>h.video.fail()],
+ ['has no picture',clips,{},h=>{h.video.videoWidth=0;h.video.opened();}],
+ ['is refused playback',clips,{},h=>{h.video.playResult=()=>Promise.reject(Error('gesture required'));h.video.opened();}],
+ ['stops its native decoder',natives,{},h=>h.players.at(-1).options.onError(Error('decoder reset'))]
+])test(`controls return when a clip picked in a playlist window ${name}`,async()=>{
+ const h=setup(options);await h.context.setPlaylist(files);const picked=pick(h,1);
+ assert.equal(hidden(h),true);const reveals=h.reveals.count;
+ await picked;fail(h);await settle();
+ assert.equal(hidden(h),false);assert.ok(h.reveals.count>reveals,'the fullscreen dock is revealed too');assert.equal(h.el('next').disabled,false);
+});
+test('controls stay hidden while a clip picked in a playlist window plays, and an old clip failing cannot reveal them',async()=>{
+ for(const files of [clips,natives]){
+  const h=setup();await h.context.setPlaylist(files);if(files===clips)h.video.opened();const old=h.players[0];
+  await pick(h,1);if(files===clips)h.video.opened();await settle();old?.options.onError(Error('stale'));
+  assert.equal(h.text('play'),'Pause');assert.equal(hidden(h),true);
+ }
+});
+test('the clip dropdown starts a clip without hiding controls or taking keyboard focus',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);h.video.opened();const select=h.el('playlist-select');
+ for(const [value,position] of [['1','2 / 3'],['2','3 / 3']]){
+  select.value=value;select.emit('change');await settle();h.video.opened();await settle();
+  assert.equal(h.text('playlist-position'),position);assert.equal(h.video.paused,false);assert.equal(hidden(h),false);assert.equal(h.el('canvas').focused,undefined);
+ }
+});

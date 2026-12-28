@@ -10,6 +10,9 @@ import {createPlaylistBrowser} from './playlist-browser.js';
 import {readPlaylistMetadata,createPlaylistThumbnail} from './playlist-media.js';
 const $=id=>document.getElementById(id), video=$('video');
 const fullscreenControls=installDesktopFullscreenControls({document,window});
+function revealControls(){$('viewer').classList?.remove('controls-hidden');fullscreenControls.reveal();}
+// Choosing a clip in a playlist window hides the controls. Bring them back whenever the user needs them to go on.
+function problem(message){status(message);revealControls();}
 // Store only explicit gallery choices, never filenames, media or audio state.
 // Missing/invalid saved values take the current default; explicit false survives.
 function readGalleryPreference(name,fallback){
@@ -136,13 +139,13 @@ async function resumeWhenReady(current){
  if(!playWhenReady||current!==generation)return;
  playWhenReady=false;pendingPlayback++;
  try{stopPreview();if(nativePlayer)await nativePlayer.play();else await video.play();}
- catch(error){if(current===generation)status(`Playback blocked: ${error.message}. Press Play to continue.`);}
+ catch(error){if(current===generation)problem(`Playback blocked: ${error.message}. Press Play to continue.`);}
  finally{if(current===generation){pendingPlayback--;schedulePreviews();}}
 }
 $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
 $('next').addEventListener('click',()=>selectClip(playlistIndex+1));
-$('playlist-select').addEventListener('change',event=>selectPlaylistItem(playlist[Number(event.target.value)]?.id));
-for(const type of ['pointerdown','keydown'])$('canvas').addEventListener(type,()=>{$('viewer').classList?.remove('controls-hidden');fullscreenControls.reveal();});
+$('playlist-select').addEventListener('change',event=>selectClip(Number(event.target.value),true));
+for(const type of ['pointerdown','keydown'])$('canvas').addEventListener(type,revealControls);
 syncPlaylist();
 const status=message=>$('status').textContent=message;
 let viewHelpFlat=null;
@@ -209,14 +212,14 @@ async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null
   const player=await createNativePlayer(file,{autoTick:false,preparedMovie,initialTime:initialTime??0,
    onFrames(a,b,options){if(current!==generation)return;renderer.setMaxSources(a,b,options);$('source').textContent='LOCAL MAX · EXPERIMENTAL EAC';$('view-title').textContent='Your point of view';syncViewHelp();},
    onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?'Buffering paired video frames… Playback time is held until frames are ready.':state.playing?`Playing locally · ${state.audio?.available?(state.audio.mode==='ambisonic'?'Head-relative ambisonic headphones':state.audio.mode+' audio'):'Audio unavailable on this browser'}.`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
-   onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();status(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
+   onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
   });
   if(current!==generation){player.close();return;}nativePlayer=player;seekDurations.set(file,player.duration);$('diagnostics-panel').hidden=false;$('play').disabled=false;$('seek').disabled=false;applyNativePreferences(player);$('muted').disabled=!player.audioState?.available;syncAudioMode(player.audioState);
   status('Experimental native MAX pipeline opened locally. Press Play. Dual HEVC frames are mapped as EAC; overlap blending is included; native audio is synchronized when supported. Your audio preferences are retained; headphone mode uses verified spatial metadata. Optical-flow seam correction is not implemented. Codec support does not guarantee real-time playback.'+(player.audioState?.available&&!player.audioState.modes.includes(preferences.audioMode)?` Preferred ${preferences.audioMode} audio is unavailable in this clip; using ${player.audioState.mode}. Your preference is kept for the next compatible clip.`:''));completeMediaReady(true);await resumeWhenReady(current);return;
  }
- if(!info.browserFallback&&!info.videoTracks.length){completeMediaReady(false);playWhenReady=false;status('No video track found in this container. Use Next to skip this clip.');return;}
+ if(!info.browserFallback&&!info.videoTracks.length){completeMediaReady(false);playWhenReady=false;problem('No video track found in this container. Use Next to skip this clip.');return;}
  pendingFile=file;pendingBlob=prepared?.blob||null;loadBrowserVideo();onBrowserPending?.();
- }catch(error){if(current===generation){completeMediaReady(false);playWhenReady=false;status(`Cannot open this file: ${error.message}. Use Next to skip this clip.`);}}
+ }catch(error){if(current===generation){completeMediaReady(false);playWhenReady=false;problem(`Cannot open this file: ${error.message}. Use Next to skip this clip.`);}}
  finally{prepared?.close();if(current===generation){mediaOpening=false;schedulePreviews();if(latestPlayback)updateNextPreload();}}
 }
 $('download-diagnostics').addEventListener('click',()=>{
@@ -241,7 +244,7 @@ function loadBrowserVideo(){
  video.src=objectURL;video.load();status('Loading local video with the browser decoder…');
 }
 function applyMediaStart(){if(mediaStartTime!==null&&Number.isFinite(video.duration)){video.currentTime=Math.max(0,Math.min(video.duration,mediaStartTime));mediaStartTime=null;}}
-video.addEventListener('loadedmetadata',()=>{if(objectURL){try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);}}});
+video.addEventListener('loadedmetadata',()=>{if(objectURL){try{applyMediaStart();}catch(error){completeMediaReady(false);problem(`Seeking failed: ${error.message}`);}}});
 function syncBrowserTime(){
  const {currentTime,duration}=video,known=Number.isFinite(duration);
  $('time').textContent=`${formatTime(currentTime)} / ${known?formatTime(duration):'--:--'}`;$('seek').value=known&&duration>0?currentTime/duration*1000:0;
@@ -258,8 +261,8 @@ function browserStatus(){status(`Video decoded locally: ${video.videoWidth} × $
 function finishBrowserLoad(){
  if(!objectURL||browserReady||video.readyState<2||(video.currentSrc&&video.currentSrc!==objectURL))return;
  browserReady=true;
- if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;status('No playable video picture found in this file. Use Next to skip this clip.');return;}
- try{applyMediaStart();}catch(error){completeMediaReady(false);status(`Seeking failed: ${error.message}`);return;}
+ if(video.videoWidth===0||video.videoHeight===0){completeMediaReady(false);playWhenReady=false;problem('No playable video picture found in this file. Use Next to skip this clip.');return;}
+ try{applyMediaStart();}catch(error){completeMediaReady(false);problem(`Seeking failed: ${error.message}`);return;}
  if(video.readyState<2){browserReady=false;return;}
  syncBrowserVideo();$('play').disabled=false;syncBrowserDuration();browserStatus();
  completeMediaReady(true);resumeWhenReady(generation);
@@ -269,8 +272,8 @@ video.addEventListener('durationchange',()=>{
  if(!objectURL||!browserReady||$('play').disabled)return;
  const learned=$('seek').disabled&&Number.isFinite(video.duration);syncBrowserDuration();if(learned)browserStatus();
 });
-video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;status('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
-async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){if(current===generation)status(`Playback blocked: ${error.message}`);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
+video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;problem('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
+async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){if(current===generation)problem(`Playback blocked: ${error.message}`);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
 $('play').addEventListener('click',togglePlayback);
 $('canvas').addEventListener('xrtoggleplay',togglePlayback);
 $('canvas').addEventListener('xrseek',event=>seekRelative(event.detail));
@@ -334,11 +337,11 @@ async function runRelativeSeek(job){
   // destination fails, try to return to the original position instead.
   if(playlist[playlistIndex]?.id!==job.items[job.index].id){
    const restored=await openTarget(job.index,job.time);if(!active())return;
-   if(!restored){relativeSeek=null;playWhenReady=false;status(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
+   if(!restored){relativeSeek=null;playWhenReady=false;problem(`Seeking failed: ${error.message} Use Previous or Next to choose a playable clip.`);return;}
   }
   if(!active())return;relativeSeek=null;playWhenReady=job.playing;const current=generation;
   await resumeWhenReady(current);
-  if(current===generation&&!relativeSeek)status(`Seeking failed: ${error.message} Kept the original position; use Previous or Next to choose a clip.`);
+  if(current===generation&&!relativeSeek)problem(`Seeking failed: ${error.message} Kept the original position; use Previous or Next to choose a clip.`);
   schedulePreviews();
  }
 }
@@ -367,7 +370,7 @@ syncAudioMode();
 $('demo').addEventListener('click',()=>{cancelRelativeSeek();completeMediaReady(false);nextClipPreload.cancel();latestPlayback=null;++generation;stopPreview();playlistEpoch++;playlistVersion++;playlist=[];playlistIndex=-1;playWhenReady=false;mediaOpening=false;pendingPlayback=0;playlistBrowser.close();$('viewer').classList?.remove('controls-hidden');syncPlaylist();$('playlist-select').replaceChildren();clearMedia();$('filename').textContent='Generated demo panorama';$('metadata').textContent='';status('This is a synthetic panorama for testing navigation—not GoPro footage.');});
 $('reset').addEventListener('click',()=>renderer?.reset());
 $('fullscreen').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('viewer').requestFullscreen();}catch{status('Full screen is unavailable in this browser or embedded context.');}});
-$('canvas').addEventListener('webglcontextlost',e=>{e.preventDefault();cancelRelativeSeek();playWhenReady=false;nextClipPreload.cancel();nativePlayer?.pause();video.pause();status('Graphics context lost. Reload this page to restore the viewer.');});
+$('canvas').addEventListener('webglcontextlost',e=>{e.preventDefault();cancelRelativeSeek();playWhenReady=false;nextClipPreload.cancel();nativePlayer?.pause();video.pause();problem('Graphics context lost. Reload this page to restore the viewer.');});
 $('canvas').addEventListener('xrerror',e=>status(`VR unavailable: ${e.detail} Close any existing immersive session in your headset or another tab, then try Enter VR again. Desktop playback is still available.`));
-$('canvas').addEventListener('rendererror',e=>status(`Video texture unavailable: ${e.detail}`));
+$('canvas').addEventListener('rendererror',e=>problem(`Video texture unavailable: ${e.detail}`));
 window.addEventListener('pagehide',()=>{cancelRelativeSeek();completeMediaReady(false);nextClipPreload.close();stopPreview();playlistEpoch++;playlist=[];++generation;playWhenReady=false;nativePlayer?.close();if(objectURL)URL.revokeObjectURL(objectURL);});
