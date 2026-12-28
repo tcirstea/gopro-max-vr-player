@@ -85,3 +85,17 @@ test('moving to the headset GPU can lose the context: the new session ends with 
   assert.ok(h.messages.every(([name,text])=>name==='rendererror'&&RELOAD.test(text)),outcome);
  }
 });
+test('context loss stops both window and XR requestAnimationFrame loops immediately',async t=>{
+ const keys=['requestAnimationFrame','document','navigator','XRWebGLLayer'],saved=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+ t.after(()=>{for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}});
+ let lost=false,windowFrame,xrFrame,windowRafs=0,xrRafs=0;
+ const gl=new Proxy({getShaderParameter:()=>true,getProgramParameter:()=>true,getParameter:()=>8192,isContextLost:()=>lost},{get:(o,k)=>k in o?o[k]:/^[A-Z_0-9]+$/.test(k)?1:()=>({})});
+ const canvas=Object.assign(new EventTarget(),{clientWidth:400,clientHeight:300,getContext:()=>gl});
+ const session=Object.assign(new EventTarget(),{renderState:{},async requestReferenceSpace(){return new EventTarget();},updateRenderState(s){Object.assign(this.renderState,s);},requestAnimationFrame(f){xrRafs++;xrFrame=f;},async end(){throw Error('exit failed');}});
+ for(const [k,value] of Object.entries({requestAnimationFrame(f){windowRafs++;windowFrame=f;},document:{getElementById:()=>null},navigator:{xr:{requestSession:async()=>session}},XRWebGLLayer:class{getViewport(){return {x:0,y:0,width:1,height:1};}}}))Object.defineProperty(globalThis,k,{value,configurable:true,writable:true});
+ const renderer=createRenderer(canvas);await renderer.enterVR();
+ const beforeWindow=windowRafs,beforeXR=xrRafs;
+ lost=true;canvas.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+ windowFrame(0);assert.equal(windowRafs,beforeWindow,'desktop loop must not reschedule after loss');
+ xrFrame(0,{session,getViewerPose:()=>null});assert.equal(xrRafs,beforeXR,'XR loop must not reschedule after loss');
+});

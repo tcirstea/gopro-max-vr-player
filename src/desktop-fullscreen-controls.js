@@ -46,7 +46,7 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
     const next=fullscreen;
     if(next===active)return;
     clearTimer();held.clear();keyboardFocus=false;pointerFocus=null;dismissed=false;
-    const focused=doc.activeElement,retainFocus=inControls(focused)||actions.contains(focused)||focused===button;moving=true;active=next;
+    const focused=doc.activeElement,retainFocus=inControls(focused)||actions.contains(focused)||transport.contains(focused)||!!playlist?.contains(focused)||focused===button;moving=true;active=next;
     if(active){
       rememberAndMove(actions,dock);rememberAndMove(transport,dock);rememberAndMove(playlist,dock);
       // Keep the modal inside the fullscreen subtree, but outside the idle dock.

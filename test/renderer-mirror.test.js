@@ -300,3 +300,66 @@ test('a view without a layer viewport is skipped instead of breaking the XR fram
  assert.equal(h.draws.length,1,'only the right eye draws');assert.equal(h.advances,1);
  h.viewports.left={x:0,y:0,width:400,height:400};h.tick(20);assert.equal(h.draws.length,3);
 });
+
+test('paused video keeps dirty flag until readyState reaches HAVE_CURRENT_DATA',()=>{
+ const h=harness(),video={tagName:'VIDEO',paused:true,readyState:1};
+ h.renderer.setSource(video);h.windowTick();assert.equal(h.uploads,0);
+ video.readyState=2;h.windowTick();assert.equal(h.uploads,1);
+ h.windowTick();assert.equal(h.uploads,1,'uploads once while paused');
+});
+
+test('desktop draw honors clamped gl.drawingBuffer dimensions and skips empty buffers',()=>{
+ const h=harness();h.gl.drawingBufferWidth=600;h.gl.drawingBufferHeight=300;
+ h.windowTick();assert.deepEqual(h.draws.at(-1).viewport,[0,0,600,300]);assert.equal(h.draws.at(-1).uniforms.aspect,2);
+ const count=h.draws.length;h.gl.drawingBufferWidth=0;h.windowTick();assert.equal(h.draws.length,count);
+});
+
+test('enterVR emits mirrorChanged only after session setup and cleans up active state on late setup failure',async()=>{
+ const h=harness(),order=[];
+ h.renderer.setDesktopMirror(true);
+ const origListen=h.session.addEventListener,origRaf=h.session.requestAnimationFrame;
+ h.session.addEventListener=(n,f)=>{order.push(`listen:${n}`);return origListen.call(h.session,n,f);};
+ h.session.requestAnimationFrame=f=>{order.push('raf');return origRaf.call(h.session,f);};
+ h.canvas.dispatchEvent=e=>{if(e.type==='xrmirrorchange')order.push(`mirror:${e.detail.active}`);h.events.push(e);};
+ await h.renderer.enterVR();
+ assert.deepEqual(order,['listen:end','listen:visibilitychange','raf','mirror:true']);
+ await h.renderer.enterVR();
+ // Late setup failure where session.end() also fails without firing end must still clear mirror active state.
+ const h2=harness(),mirrorActive=[];
+ h2.renderer.setDesktopMirror(true);
+ h2.canvas.dispatchEvent=e=>{if(e.type==='xrmirrorchange')mirrorActive.push(e.detail.active);h2.events.push(e);};
+ h2.session.requestAnimationFrame=()=>{throw Error('late raf failure');};
+ h2.session.end=async()=>{throw Error('end failed');};
+ await assert.rejects(h2.renderer.enterVR(),/late raf failure/);
+ assert.equal(mirrorActive.includes(true),false,'never announces active before rAF succeeds');
+ assert.equal(mirrorActive.at(-1),false,'catch cleanup emits inactive mirror state');
+ h2.windowTick();assert.equal(h2.draws.length,1,'desktop rendering resumes after failed setup');
+});
+
+test('xrDraw tolerates throwing controller getPose during grip drag',async()=>{
+ const h=harness();await h.renderer.enterVR();h.tick(0);
+ h.input.gamepad.buttons[1].pressed=true;h.tick(20);
+ h.frame.getPose=()=>{throw Error('controller space invalid');};
+ assert.doesNotThrow(()=>h.tick(40));assert.equal(h.draws.length,6);
+});
+
+test('transitioning to flat mode inside onBeforeRender anchors to the current head pose immediately',async()=>{
+ const h=harness();await h.renderer.enterVR();
+ const head=identity.slice();head[12]=1;head[13]=1.6;head[14]=2;
+ h.setPose({transform:{matrix:head},views:h.views});
+ let switched=false;
+ h.renderer.onBeforeRender(()=>{if(!switched){switched=true;h.renderer.setSource({videoWidth:1920,videoHeight:1080},{projection:'flat'});}});
+ h.tick(0);
+ assert.equal(h.draws.at(-1).uniforms.mode,2);
+ assert.deepEqual(h.draws.at(-1).uniforms.flatCenter,[1,1.6,0]);
+});
+
+test('session end clears desktop mirror without rebinding the dead XR framebuffer',async()=>{
+ const h=harness();h.renderer.setDesktopMirror(true);await h.renderer.enterVR();h.tick(0);
+ assert.equal(h.framebuffer,'XR');
+ const beforeBindings=h.bindings.length,beforeClears=h.clears.length;
+ await h.renderer.enterVR();
+ assert.equal(h.clears.length,beforeClears+1);assert.equal(h.clears.at(-1).framebuffer,null);
+ assert.equal(h.framebuffer,null);
+ assert.deepEqual(h.bindings.slice(beforeBindings),[null]);
+});

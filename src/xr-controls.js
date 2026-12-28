@@ -36,10 +36,10 @@ export function createXRControls({zoom, seek, togglePlayback, resetZoom=()=>{},d
     const sample=samples.find(s=>!s.clicked&&(Math.abs(s.x)>.2||Math.abs(s.y)>.2));
     if(sample?.source!==stickOwner){stickOwner=sample?.source||null;direction=0;repeatAt=0;}
     let nextDirection=0;
-    if(sample&&!resetClicked){
+    if(sample){
       const {x,y,dt}=sample;
       const vertical=Math.abs(y)>.2 && Math.abs(y)>=Math.abs(x);
-      if(vertical){
+      if(vertical&&!resetClicked){
         if(zoomGesture&&zoomGesture!==sample.source)zoomEnd();
         zoomGesture=sample.source;zoom(Math.sign(y)*(Math.abs(y)-.2)/.8*600*dt,time);
       }

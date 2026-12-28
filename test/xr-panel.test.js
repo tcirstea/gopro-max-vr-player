@@ -387,3 +387,36 @@ test('panel and caption are not drawn mirrored from behind, and browsing does no
  for(let i=0;i<10;i++){h.state.currentTime+=.1;h.panel.draw(front);}
  assert.equal(uploads,browsingUploads);
 });
+
+test('auto-hide timer resets elapsed time when paused or buffering before resuming',()=>{
+ const timer=createPanelTimer();
+ for(let t=0;t<=1900;t+=100)assert.equal(timer.update(t,true),false);
+ assert.equal(timer.update(2000,false),false);
+ for(let t=2100;t<4000;t+=100)assert.equal(timer.update(t,true),false);
+ assert.equal(timer.update(4000,true),true);
+});
+
+test('pending reveal clears when getPose returns null without wedging other hand or popping up later',t=>{
+ const h=harness(t);h.panel.reset();h.rays.delete(h.right.targetRaySpace);
+ h.panel.show(h.right);h.tick();assert.equal(panelVisible(h),false);
+ // Regaining tracking later must not trigger a delayed phantom popup.
+ h.rays.set(h.right.targetRaySpace,identity());h.tick();assert.equal(panelVisible(h),false);
+ // An untracked reveal attempt must not wedge pending or block the other hand.
+ h.rays.delete(h.right.targetRaySpace);h.panel.show(h.right);h.tick();
+ h.panel.show(h.left);h.tick();assert.equal(panelVisible(h),true);
+});
+
+test('non-finite duration formats as --:-- and non-finite time/duration keep progress finite',t=>{
+ const h=harness(t),labels=[],rects=[],arcs=[];
+ h.ctx.fillText=text=>labels.push(text);
+ h.ctx.fillRect=(...args)=>rects.push(args);
+ h.ctx.arc=(...args)=>arcs.push(args);
+ const view={projectionMatrix:identity(),transform:{inverse:{matrix:identity()}}};
+ for(const [duration,currentTime,expected] of [[Infinity,25,'0:25 / --:--'],[NaN,NaN,'0:00 / --:--'],[100,NaN,'0:00 / 1:40'],[0,0,'0:00 / 0:00']]){
+  labels.length=0;rects.length=0;arcs.length=0;
+  h.state.duration=duration;h.state.currentTime=currentTime;h.panel.draw(view);
+  assert.ok(labels.includes(expected),`${duration}/${currentTime}: ${labels}`);
+  for(const r of rects)assert.ok(r.every(Number.isFinite),`finite fillRect for ${duration}/${currentTime}`);
+  for(const a of arcs)assert.ok(a.every(Number.isFinite),`finite arc for ${duration}/${currentTime}`);
+ }
+});

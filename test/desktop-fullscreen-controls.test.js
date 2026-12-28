@@ -192,3 +192,18 @@ test('a page without the fullscreen button still gets working fullscreen control
  h.tick(2000);assert.ok(h.hidden());
  h.fullscreen(false);assert.deepEqual(h.main.children,h.mainOrder);assert.deepEqual(h.viewer.children,h.viewerOrder);
 });
+
+test('entering fullscreen preserves keyboard focus inside playback controls and playlist when reparenting drops focus',()=>{
+ for(const target of ['play','playlist']){
+  const h=harness();
+  // Simulate browser reparenting clearing focus to document when a focused subtree is moved.
+  for(const node of [h.transport,h.playlist]){
+   const remove=node.remove.bind(node);
+   node.remove=()=>{if(node.contains(h.doc.activeElement))h.doc.activeElement=h.doc;remove();};
+  }
+  const el=h[target];el.focus();el.emit('keydown',{key:'f'});
+  h.fullscreen(true);assert.equal(h.doc.activeElement,el,target);
+  h.tick(10000);assert.ok(!h.hidden(),`${target} keyboard focus keeps controls pinned`);
+  h.fullscreen(false);assert.equal(h.doc.activeElement,el,`${target} focus survives exit`);
+ }
+});
