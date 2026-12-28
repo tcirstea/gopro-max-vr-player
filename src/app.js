@@ -41,7 +41,7 @@ function applyNativePreferences(player){
 
 let renderer,objectURL=null,generation=0,pendingFile=null,pendingBlob=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
 let playlist=[],playlistIndex=-1,playWhenReady=false,playlistEpoch=0,playlistVersion=0,playlistSort='added',playlistDescending=false;
-let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0;
+let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0,pageStored=false;
 let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null,browserReady=false;
 const seekDurations=new WeakMap();
 function completeMediaReady(ready){const callback=mediaReadyCallback;mediaReadyCallback=null;callback?.(ready);}
@@ -74,7 +74,7 @@ function isPlaying(){return !!(nativePlayer?.playing||(!video.paused&&objectURL)
 // What the next clip should inherit. A native play() first waits for its audio context, so `playing` alone misses it.
 function playIntent(){return relativeSeek?relativeSeek.playing:isPlaying()||playWhenReady||(!!nativePlayer&&pendingPlayback>0);}
 function schedulePreviews(){
- if(relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||isPlaying()||!playlist.length)return;
+ if(pageStored||relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||isPlaying()||!playlist.length)return;
  const epoch=playlistEpoch;
  previewRunning=true;previewAbort=new AbortController();const signal=previewAbort.signal;
  (async()=>{
@@ -377,4 +377,9 @@ $('fullscreen').addEventListener('click',async()=>{try{if(document.fullscreenEle
 $('canvas').addEventListener('webglcontextlost',e=>{e.preventDefault();cancelRelativeSeek();playWhenReady=false;nextClipPreload.cancel();nativePlayer?.pause();video.pause();problem('Graphics context lost. Reload this page to restore the viewer.');});
 $('canvas').addEventListener('xrerror',e=>status(`VR unavailable: ${e.detail} Close any existing immersive session in your headset or another tab, then try Enter VR again. Desktop playback is still available.`));
 $('canvas').addEventListener('rendererror',e=>problem(`Video texture unavailable: ${e.detail}`));
-window.addEventListener('pagehide',()=>{cancelRelativeSeek();completeMediaReady(false);nextClipPreload.close();stopPreview();playlistEpoch++;playlist=[];++generation;playWhenReady=false;nativePlayer?.close();if(objectURL)URL.revokeObjectURL(objectURL);});
+window.addEventListener('pagehide',event=>{
+ // Browsers may keep the page in memory and restore it on Back. Only pause then: the queue, players and object URL are still needed.
+ if(event?.persisted){pageStored=true;stopPreview();nextClipPreload.cancel();if(relativeSeek)relativeSeek.playing=false;playWhenReady=false;nativePlayer?.pause();video.pause();$('play').textContent='Play';return;}
+ cancelRelativeSeek();completeMediaReady(false);nextClipPreload.close();stopPreview();playlistEpoch++;playlist=[];++generation;playWhenReady=false;nativePlayer?.close();if(objectURL)URL.revokeObjectURL(objectURL);
+});
+window.addEventListener('pageshow',event=>{if(event.persisted){pageStored=false;schedulePreviews();}});

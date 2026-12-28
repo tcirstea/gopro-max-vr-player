@@ -181,3 +181,21 @@ test('canceling a pending cross-clip seek by sorting no longer leaves the page s
  const h=setup({readDuration:()=>new Promise(()=>{})});await h.context.setPlaylist(natives);h.players[0].currentTime=18;
  h.context.seekRelative(5);assert.match(h.text('status'),/^Seeking across/);h.context.sortPlaylist('size',true);await settle();assert.match(h.text('status'),/canceled/);
 });
+test('a page kept in memory for Back only pauses, and the player still works when it returns',async()=>{
+ for(const files of [clips,natives]){
+  const native=files===natives,h=setup();await h.context.setPlaylist(files);if(!native)h.video.opened();await h.context.togglePlayback();await settle();const previews=h.previews.length;
+  h.send('pagehide',{persisted:true});await settle();
+  assert.equal(native?h.players[0].playing:!h.video.paused,false);assert.equal(h.text('play'),'Play');assert.equal(h.previews.length,previews,'no preview work while stored');assert.deepEqual(h.revoked,[]);
+  h.send('pageshow',{persisted:true});await settle();assert.ok(h.previews.length>previews);assert.equal(h.context.playlistState().items.length,3);
+  await h.context.togglePlayback();assert.equal(native?h.players[0].playing:!h.video.paused,true);assert.equal(h.players[0]?.closed,undefined);
+  h.el('next').emit('click');await settle();if(!native)h.video.opened();await settle();assert.equal(h.text('filename'),files[1].name);assert.equal(h.text('play'),'Pause');
+ }
+});
+test('leaving during a load or cross-clip seek finishes it paused; a page that will not return is torn down',async()=>{
+ let read;const h=setup({readDuration:()=>new Promise(resolve=>read=resolve)});await h.context.setPlaylist(natives);await h.context.togglePlayback();h.players[0].currentTime=18;
+ h.context.seekRelative(5);await settle();h.send('pagehide',{persisted:true});h.send('pageshow',{persisted:true});read(20);await settle();
+ assert.equal(h.text('playlist-position'),'2 / 3');assert.equal(h.players[1].options.initialTime,3);assert.equal(h.players[1].playing,false);assert.equal(h.text('play'),'Play');
+ h.send('pagehide',{persisted:false});assert.equal(h.players[1].closed,true);assert.equal(h.context.playlistState().items.length,0);
+ const flat=setup();await flat.context.setPlaylist(clips);await flat.context.selectClip(1,true);flat.send('pagehide',{persisted:true});flat.send('pageshow',{persisted:true});flat.video.opened();await settle();
+ assert.equal(flat.video.plays,0);assert.equal(flat.el('play').disabled,false);flat.send('pagehide',{persisted:false});assert.deepEqual(flat.revoked,['blob:1','blob:2']);
+});
