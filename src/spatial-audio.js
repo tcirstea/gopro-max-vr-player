@@ -6,15 +6,27 @@
  * Web Audio graph semantics: https://www.w3.org/TR/webaudio/#PannerNode
  */
 const IDENTITY=Object.freeze([1,0,0,0,1,0,0,0,1]);
-// A basic SN3D cube decoder is (W + 3 r·[X,Y,Z])/8. First-order
-// max-rE weighting (1/sqrt(3)) gives (W + sqrt(3) r·[X,Y,Z])/8.
-// A further 1/4 gain leaves 12 dB of headroom: the sum of the absolute
-// coefficients of all eight outputs is <=1 for four independently full-scale
-// input channels. HRTF filter peaks still depend on the browser; this is not a limiter.
-export const SPATIAL_HEADROOM=0.25;
+// Speaker feeds are (a·W + b·r·[X,Y,Z])/8 for eight unit directions r.
+// b/a=3 ("basic") reproduces the low-frequency time difference between the ears,
+// the main left/right cue. b/a=sqrt(3) (first-order max-rE) suits high frequencies,
+// where only level differences can survive; alone it shrinks the time difference.
+// High frequencies add up as power, not amplitude, across the eight speakers, which
+// measured 4.6 dB dull against one HRTF source; a further sqrt(3) on that band makes
+// up 4.8 dB. Together only W differs between the bands.
+export const DECODE_BANDS=Object.freeze({low:Object.freeze([1,3,3,3]),high:Object.freeze([Math.sqrt(3),3,3,3])});
+// Headphone listeners always sit at the centre, so basic decoding may extend above
+// the usual ~700 Hz for loudspeakers: time cues improve up to about here.
+export const CROSSOVER_HZ=1200;
+// Level: matched by measurement to the stereo path playing the same programme.
+// The limiter only acts near full scale, scales both ears equally, so it cannot move
+// the image, and delays the sound by 6 ms. DynamicsCompressorNode also always adds
+// its own make-up gain, 0.6 x 5.7 = 3.4 dB at these settings: changing a setting
+// changes the loudness, so measure both together.
+export const SPATIAL_GAIN=.85;
+export const LIMITER=Object.freeze({threshold:-6,knee:0,ratio:20,attack:.002,release:.1});
 export const VIRTUAL_SPEAKERS=Object.freeze([-1,1].flatMap(x=>[-1,1].flatMap(y=>[-1,1].map(z=>{
  const r=1/Math.sqrt(3),direction=Object.freeze([x*r,y*r,z*r]);
- return Object.freeze({direction,position:Object.freeze([-y*r,z*r,-x*r]),gains:Object.freeze([1,y,z,x].map(v=>v*SPATIAL_HEADROOM/8))});
+ return Object.freeze({direction,position:Object.freeze([-y*r,z*r,-x*r]),gains:Object.freeze([1,y*r,z*r,x*r].map(v=>v/8))});
 }))));
 
 /** Convert a column-major camera-to-source rotation to listener axes.
@@ -30,6 +42,7 @@ export function listenerOrientation(rotation=IDENTITY){
  if(det<.998)throw new Error('Audio view rotation must preserve handedness.');
  return {forward:columns[2].map(v=>v===0?0:-v),up:columns[1]};
 }
+function discrete(node,channels){node.channelCount=channels;node.channelCountMode='explicit';node.channelInterpretation='discrete';return node;}
 function coordinates(node,kind,values,time){
  const names=kind==='position'?['positionX','positionY','positionZ']:kind==='forward'?['forwardX','forwardY','forwardZ']:['upX','upY','upZ'];
  if(names.every(name=>node[name]?.setValueAtTime)){names.forEach((name,i)=>node[name].setValueAtTime(values[i],time));return true;}
@@ -46,16 +59,25 @@ export function createSpatialAudio(context,destination=context.destination){
  try{
   // Explicit discrete input prevents Web Audio's speaker-layout downmix rules
   // from treating W,Y,Z,X as a conventional surround layout.
-  const input=own(context.createGain());input.channelCount=4;input.channelCountMode='explicit';input.channelInterpretation='discrete';
-  const splitter=own(context.createChannelSplitter(4));input.connect(splitter);
+  const input=own(discrete(context.createGain(),4)),bands=[[],[],[],[]];
+  // Linkwitz-Riley split: with the high half inverted, both halves have the same
+  // phase, so W and Y,Z,X stay aligned through the crossover. A shelf filter on
+  // only some channels does not, and makes sources drift as the head turns.
+  for(const [type,weights,sign] of [['lowpass',DECODE_BANDS.low,1],['highpass',DECODE_BANDS.high,-1]]){
+   const filter=own(discrete(context.createBiquadFilter(),4)),splitter=own(context.createChannelSplitter(4));
+   filter.type=type;filter.frequency.value=CROSSOVER_HZ;filter.Q.value=20*Math.log10(.5);input.connect(filter);filter.connect(splitter);
+   weights.forEach((weight,channel)=>{const gain=own(discrete(context.createGain(),1));gain.gain.value=sign*weight*SPATIAL_GAIN;splitter.connect(gain,channel,0);bands[channel].push(gain);});
+  }
+  const limiter=own(context.createDynamicsCompressor());for(const [name,value] of Object.entries(LIMITER))limiter[name].value=value;
+  limiter.connect(destination);
   for(const speaker of VIRTUAL_SPEAKERS){
-   const panner=own(context.createPanner());panner.panningModel='HRTF';panner.distanceModel='inverse';panner.refDistance=1;panner.rolloffFactor=0;panner.coneInnerAngle=360;panner.coneOuterAngle=360;panner.coneOuterGain=1;panner.channelCount=1;panner.channelCountMode='explicit';panner.channelInterpretation='discrete';
+   const panner=own(discrete(context.createPanner(),1));panner.panningModel='HRTF';panner.distanceModel='inverse';panner.refDistance=1;panner.rolloffFactor=0;panner.coneInnerAngle=360;panner.coneOuterAngle=360;panner.coneOuterGain=1;
    if(!coordinates(panner,'position',speaker.position,context.currentTime))panner.setPosition(...speaker.position);
    for(let channel=0;channel<4;channel++){
-    const gain=own(context.createGain());gain.gain.value=speaker.gains[channel];gain.channelCount=1;gain.channelCountMode='explicit';gain.channelInterpretation='discrete';
-    splitter.connect(gain,channel,0);gain.connect(panner);
+    const gain=own(discrete(context.createGain(),1));gain.gain.value=speaker.gains[channel];
+    for(const band of bands[channel])band.connect(gain);gain.connect(panner);
    }
-   panner.connect(destination);
+   panner.connect(limiter);
   }
   const listener=context.listener;
   if(!coordinates(listener,'position',[0,0,0],context.currentTime))listener.setPosition(0,0,0);

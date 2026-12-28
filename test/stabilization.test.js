@@ -85,3 +85,30 @@ test('concurrent preparations serialize distinct packets for the dedicated share
  const s=await createMaxStabilization(file,frames(3),async sample=>{active++;maxActive=Math.max(maxActive,active);await new Promise(resolve=>setImmediate(resolve));const bytes=new Uint8Array(await file.slice(sample.offset,sample.offset+sample.size).arrayBuffer());active--;return bytes;});
  await s.prepare(0);const [a,b]=await Promise.all([s.prepare(40000),s.prepare(80000)]);near(a,axis(0,.1),.0001);near(b,axis(0,.2),.0001);assert.equal(maxActive,1);assert.equal(s.getDiagnostics().pendingPackets,0);s.close();
 });
+
+// Telemetry and video may stop on different frames. counts: samples per packet.
+const spinning=(counts,{gapAt=-1,gap=0}={})=>{let n=0;return fixture(counts.map((count,i)=>{if(i===gapAt)n+=gap;const qs=Array.from({length:count},(_,k)=>axis(0,(n+k)*.01));n+=count;return packet(qs,undefined,n);}));};
+for(const [name,counts,last] of [['one sample short',[25,25,25,24],98],['a whole final packet short',[25,25,25],74],['three samples long',[25,25,25,28],99],['one packet long',[25,25,25,50],99]])test(`telemetry ${name} keeps the final view and stays enabled`,async()=>{
+ const s=await createMaxStabilization(spinning(counts),frames(100)),held=99-last;
+ near(await s.prepare(99*40000),axis(0,last*.01),.0001);assert.equal(s.getDiagnostics().enabled,true,'seeking straight to the end is safe');
+ for(let i=0;i<100;i++)near(await s.prepare(i*40000),axis(0,Math.min(i,last)*.01),.0001);
+ near(await s.prepare(0),identity);near(await s.prepare(50*40000),axis(0,.5),.0001);
+ const d=s.getDiagnostics();assert.equal(d.status,'ready');assert.equal(d.heldTailFrames,held?held+1:0);s.close();
+});
+test('short clips tolerate a small telemetry mismatch in either direction',async()=>{
+ for(const count of [9,8,12]){const s=await createMaxStabilization(spinning([count]),frames(10));near(await s.prepare(9*40000),axis(0,Math.min(9,count-1)*.01),.0001);near(await s.prepare(0),identity);assert.equal(s.getDiagnostics().enabled,true);s.close();}
+});
+test('telemetry that is not frame-aligned is still rejected',async()=>{
+ for(const [name,file,video,frame,reason] of [
+  ['more than one packet short',spinning([25,25,25]),101,100,/cover/],
+  ['more than one packet long',spinning([25,25,25,51]),100,99,/counters/],
+  ['a gap between packets',spinning([25,25,25,22],{gapAt:2,gap:3}),100,51,/cover/],
+  ['half as many samples as frames',spinning([15]),30,25,/cover/],
+  ['twice as many samples as frames',spinning([60]),30,0,/counters/],
+  ['a counter that restarts',fixture([packet([identity,identity],undefined,102),packet([identity,identity],undefined,2)]),4,3,/counters/],
+  ['a truncated final packet',fixture([packet([identity,identity]),Buffer.alloc(16)]),40,39,/record|streams/]
+ ]){
+  const s=await createMaxStabilization(file,frames(video));assert.equal(await s.prepare(frame*40000),null,name);
+  const d=s.getDiagnostics();assert.equal(d.status,'unavailable',name);assert.match(d.reason,reason,name);assert.equal(await s.prepare(0),null,name);s.close();
+ }
+});

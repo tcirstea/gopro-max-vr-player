@@ -34,13 +34,18 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
   for(const request of requests.values()){
    const failed=request.entries.find(entry=>entry.state==='error');
    if(failed){releaseRequest(request,failed.error);continue;}
-   if(!request.entries.every(entry=>entry.state==='ready'))continue;
    // Return an exact sample-owned buffer: a tiny sample must not keep an
    // evicted 64 MiB cache chunk alive while WebCodecs copies its input.
+   // Copy and release each chunk as soon as it is ready. Holding one while
+   // waiting for the next lets four distant readers fill the budget and deadlock.
    try{
-    const data=new Uint8Array(request.sample.size);let copied=0;
-    for(const entry of request.entries){const start=Math.max(request.sample.offset,entry.start),end=Math.min(request.sample.offset+request.sample.size,entry.end);data.set(new Uint8Array(entry.data,start-entry.start,end-start),copied);copied+=end-start;entry.lastUse=++clock;}
-    stats.sampleBytesCopied+=data.byteLength;prepared=true;releaseRequest(request,null,data);
+    const {offset,size}=request.sample;
+    for(const entry of request.entries.filter(entry=>entry.state==='ready')){
+     request.data??=new Uint8Array(size);
+     const start=Math.max(offset,entry.start),end=Math.min(offset+size,entry.end);request.data.set(new Uint8Array(entry.data,start-entry.start,end-start),start-offset);
+     entry.lastUse=++clock;entry.refs--;request.entries.splice(request.entries.indexOf(entry),1);
+    }
+    if(!request.entries.length){stats.sampleBytesCopied+=size;prepared=true;releaseRequest(request,null,request.data);}
    }catch(error){releaseRequest(request,error);}
   }
  }
@@ -51,8 +56,9 @@ export function createChunkedInput(file,{chunkBytes=LARGE_FILE_CHUNK_BYTES,maxCh
    const ready=[...entries.values()].filter(other=>other.state==='ready'&&!other.refs);
    let victim=ready.filter(other=>!protectedKey(other.key)&&(demand||!wanted(other.key))).sort((a,b)=>a.lastUse-b.lastUse)[0];
    // Audio can occupy a third distant region. Previously-used current keys
-   // are only a preference: active requests retain refs and are never evicted.
-   // Demands may replace inactive old-current chunks to avoid a full-cache deadlock.
+   // are only a preference. Ready chunks were already copied to their readers
+   // and at most two of the four or more slots are loading, so a demand always
+   // finds room here: every distant reader can progress.
    if(!victim&&demand)victim=ready.sort((a,b)=>a.lastUse-b.lastUse)[0];
    if(!victim)return false;
    entries.delete(victim.key);reservedBytes-=victim.end-victim.start;victim.data=null;

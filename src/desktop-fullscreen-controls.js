@@ -5,7 +5,7 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
   const actions=viewer?.querySelector?.('.viewer-bottom'),transport=byId('playback-controls'),playlist=byId('playlist'),dialog=byId('playlist-window'),button=byId('fullscreen');
   // The page may be missing its viewer (for example, during embedding/teardown).
   if(!viewer||!canvas||!dock||!actions||!transport)return {reveal(){},hide(){},dispose(){}};
-  let active=false,disposed=false,timer=null,keyboardFocus=false,keyboardMode=false,pointerFocus=null,blurred=false,moving=false;
+  let active=false,disposed=false,timer=null,keyboardFocus=false,keyboardMode=false,pointerFocus=null,blurred=false,moving=false,dismissed=false;
   const held=new Set(),listeners=[],homes=[];
   function listen(target,name,handler,options){target?.addEventListener(name,handler,options);listeners.push(()=>target?.removeEventListener(name,handler,options));}
   const inControls=node=>!!node&&(dock.contains(node)||dialog?.contains(node));
@@ -14,7 +14,7 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
   function arm(){clearTimer();if(active&&!doc.hidden&&!blurred&&!pinned())timer=later(hide,2000);}
   function reveal(){
     if(!active||disposed)return;
-    viewer.classList.remove('controls-hidden','fullscreen-controls-hidden');arm();
+    dismissed=false;viewer.classList.remove('controls-hidden','fullscreen-controls-hidden');arm();
   }
   function hide(){
     clearTimer();if(!active||disposed||pinned())return;
@@ -24,6 +24,11 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
     if(dock.contains(doc.activeElement)){moving=true;canvas.focus({preventScroll:true});moving=false;}
     viewer.classList.add('fullscreen-controls-hidden');
   }
+  // The page hides the controls when a clip is chosen. What is left of that same
+  // choice, such as a change event reaching the dock or the gallery's delayed close,
+  // must not bring them back. The next pointer, key or focus does.
+  function dismiss(){hide();dismissed=viewer.classList.contains('fullscreen-controls-hidden');}
+  function controlUsed(){if(!dismissed)reveal();}
   function closeForMove(node){
     // Removing an open modal from the DOM drops its top-layer membership but
     // leaves .open true. Close first so Browse playlist can showModal again.
@@ -41,7 +46,7 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
     button.setAttribute('aria-pressed',String(fullscreen));
     const next=fullscreen;
     if(next===active)return;
-    clearTimer();held.clear();keyboardFocus=false;pointerFocus=null;
+    clearTimer();held.clear();keyboardFocus=false;pointerFocus=null;dismissed=false;
     const focused=doc.activeElement,retainFocus=inControls(focused)||actions.contains(focused)||focused===button;moving=true;active=next;
     if(active){
       rememberAndMove(actions,dock);rememberAndMove(transport,dock);rememberAndMove(playlist,dock);
@@ -106,8 +111,8 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
   listen(doc,'keydown',keydown,true);
   listen(viewer,'focusin',focusIn);
   listen(viewer,'focusout',focusOut);
-  for(const name of ['input','change','click'])listen(dock,name,reveal);
-  listen(dialog,'close',()=>{held.clear();reveal();});
+  for(const name of ['input','change','click'])listen(dock,name,controlUsed);
+  listen(dialog,'close',()=>{held.clear();controlUsed();});
   listen(win,'blur',suspend);listen(win,'focus',resume);
   listen(doc,'visibilitychange',()=>{if(doc.hidden)suspend();else resume();});
   function dispose(){
@@ -117,5 +122,5 @@ export function installDesktopFullscreenControls({document:doc,window:win,setTim
   }
   listen(win,'pagehide',event=>{if(event.persisted)suspend();else dispose();});
   listen(win,'pageshow',event=>{if(event.persisted){sync();resume();}});sync();
-  return {reveal,hide,dispose};
+  return {reveal,hide:dismiss,dispose};
 }

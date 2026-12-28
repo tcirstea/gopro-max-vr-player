@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import {createXRControls} from '../src/xr-controls.js';
 import assert from 'node:assert/strict';
+import {quaternionMatrix,multiplyMatrix3} from '../src/quaternion.js';
 import {placePanel,panelHit,panelTarget,createPanelTimer,createXRPanel} from '../src/xr-panel.js';
 const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 test('panel is placed along controller ray and stays world anchored',()=>{
@@ -9,6 +10,24 @@ test('panel is placed along controller ray and stays world anchored',()=>{
  ray[12]=10;assert.equal(panelHit(panel,ray),null);assert.deepEqual(panel.center,[.3,0,-1.6]);
  const behind=identity();behind[10]=-1;assert.equal(panelHit(panel,behind),null);
  const overhead=identity();overhead[9]=-1;overhead[10]=0;assert.ok(placePanel(overhead,viewer).right.every(Number.isFinite));
+});
+test('panel summoned near the floor or ceiling is upright for the viewer, whichever way they face',()=>{
+ const turn=(axis,degrees)=>quaternionMatrix([Math.cos(degrees*Math.PI/360),...axis.map(v=>v*Math.sin(degrees*Math.PI/360))]);
+ const rigid=(r,p=[0,0,0])=>[r[0],r[1],r[2],0,r[3],r[4],r[5],0,r[6],r[7],r[8],0,...p,1];
+ const dot=(a,b)=>a.reduce((n,v,i)=>n+v*b[i],0);
+ for(const heading of [0,45,90,180,-90])for(const [aim,hand] of [[-90,[0,0,0]],[-80,[0,-.45,-.15]],[-85,[.25,-.7,.05]],[-105,[.25,-.7,.05]],[90,[0,0,0]],[85,[.25,.1,-.1]]]){
+  const body=turn([0,1,0],heading),at=[0,1,2].map(i=>body[i]*hand[0]+body[3+i]*hand[1]+body[6+i]*hand[2]);
+  const panel=placePanel(rigid(multiplyMatrix3(body,turn([1,0,0],aim)),at),rigid(body)),label=`heading ${heading}, aim ${aim}`;
+  // Looking down, the top of the text is away from the feet; looking up, it is behind the head.
+  const forward=[-body[6],0,-body[8]],side=[body[0],0,body[2]];
+  assert.ok(dot(panel.up,forward)*Math.sign(panel.normal[1])>.95,`${label}: up ${panel.up}`);assert.ok(dot(panel.right,side)>.95,`${label}: right ${panel.right}`);
+  for(const v of [panel.normal,panel.right,panel.up])assert.ok(Math.abs(Math.hypot(...v)-1)<1e-6,label);
+ }
+ // Lying on one side with the panel below: the top of the head is the only useful up.
+ for(const heading of [0,90,200])for(const lean of [-90,-85,90]){
+  const lying=multiplyMatrix3(turn([0,1,0],heading),turn([0,0,1],lean)),panel=placePanel(rigid(turn([1,0,0],-90)),rigid(lying));
+  assert.ok(dot(panel.up,[lying[3],lying[4],lying[5]])>.99,`lying ${heading}/${lean}: up ${panel.up}`);
+ }
 });
 test('buttons and broad progress target respect capabilities',()=>{
  const state={canMute:true,canPrevious:true,canPlay:true,canNext:true,canSeek:true};

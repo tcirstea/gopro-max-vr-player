@@ -5,14 +5,18 @@ const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-7,`${a} != ${b}`);
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function track({kind='pcm-s32le',mode=kind==='aac'?'stereo':'ambisonic',count=200,duration=count*.01,start=0,inputIndex=2}={}){return {kind,mode,inputIndex,channels:kind==='aac'?2:4,sampleRate:48000,duration,spatial:kind==='aac'?null:{order:1},config:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2},samples:Array.from({length:count},(_,i)=>({offset:i*7680,size:kind==='aac'?4:7680,timestamp:Math.round((start+i*.01)*1e6),duration:10000,frames:480,key:true}))};}
 function movie(tracks=[track()],duration=2){const reads=[];return {audioTracks:tracks,duration,reads,async read(s,t,i){reads.push([t,i]);return new Uint8Array(s.size);}};}
-async function harness(run,{supported=true,hold=false,configureError=false}={}){
+// Real packet tables: whole-frame packets whose times are rounded to microseconds.
+function packed({rate=48000,chunk=4096,seconds=3,...rest}={}){const count=Math.ceil(seconds*rate/chunk),at=i=>Math.round(i*chunk/rate*1e6);return {...track({count}),sampleRate:rate,duration:count*chunk/rate,samples:Array.from({length:count},(_,i)=>({offset:0,size:chunk*16,frames:chunk,timestamp:at(i),duration:at(i+1)-at(i),key:true})),...rest};}
+// Output frames a browser renders for one slice: ceil(start) up to ceil(end).
+const frames=(s,rate=48000)=>Math.ceil((s.when+s.duration)*rate-1e-6)-Math.ceil(s.when*rate-1e-6);
+async function harness(run,{supported=true,hold=false,configureError=false,panner=true,lose=()=>false}={}){
  const keys=['AudioContext','webkitAudioContext','AudioDecoder','EncodedAudioChunk'],saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),contexts=[],decoders=[],data=[];
  const param=()=>({value:0,setValueAtTime(value){this.value=value;}});
- class Node{constructor(type){this.type=type;this.connections=[];this.disconnects=0;this.gain=param();for(const k of ['position','forward','up'])for(const axis of ['X','Y','Z'])this[k+axis]=param();}connect(...args){this.connections.push(args);}disconnect(){this.disconnects++;}}
- class Context{constructor(){this.currentTime=0;this.state='suspended';this.nodes=[];this.buffers=[];this.sources=[];this.destination={};this.listener=new Node('listener');contexts.push(this);}node(type){const n=new Node(type);this.nodes.push(n);return n;}createGain(){return this.node('gain');}createChannelSplitter(){return this.node('splitter');}createPanner(){return this.node('panner');}createBuffer(channels,length,rate){const b={numberOfChannels:channels,length,sampleRate:rate,duration:length/rate,planes:Array.from({length:channels},()=>new Float32Array(length)),copyToChannel(p,c){this.planes[c].set(p);}};this.buffers.push(b);return b;}createBufferSource(){const n=this.node('source');n.start=(when,offset,duration)=>{n.when=when;n.offset=offset;n.duration=duration;};n.stop=()=>{n.stopped=true;};this.sources.push(n);return n;}async resume(){this.state='running';}async close(){this.state='closed';}advance(to){this.currentTime=to;for(const s of this.sources)if(!s.ended&&s.when+s.duration<=to){s.ended=true;s.onended?.();}}}
- class Decoder{static async isConfigSupported(){return {supported};}constructor(options){this.options=options;this.state='unconfigured';this.chunks=[];this.decodeQueueSize=0;decoders.push(this);}configure(){if(configureError)throw Error('configuration failure');this.state='configured';}decode(chunk){this.chunks.push(chunk);if(!hold)queueMicrotask(()=>this.emit(1));}emit(n=Infinity){for(const chunk of this.chunks.splice(0,n)){const out={numberOfChannels:2,numberOfFrames:480,sampleRate:48000,timestamp:chunk.timestamp,closed:false,copyTo(p){p.fill(.25);},close(){this.closed=true;}};data.push(out);this.options.output(out);}}async flush(){if(!hold)this.emit();}close(){this.state='closed';}}
+ class Node{constructor(type){this.type=type;this.connections=[];this.disconnects=0;for(const k of ['gain','frequency','Q','threshold','knee','ratio','attack','release'])this[k]=param();for(const k of ['position','forward','up'])for(const axis of ['X','Y','Z'])this[k+axis]=param();}connect(...args){this.connections.push(args);}disconnect(){this.disconnects++;}}
+ class Context{constructor(){this.currentTime=0;this.state='suspended';this.nodes=[];this.buffers=[];this.sources=[];this.destination={};this.listener=new Node('listener');contexts.push(this);}node(type){const n=new Node(type);this.nodes.push(n);return n;}createGain(){return this.node('gain');}createChannelSplitter(){return this.node('splitter');}createPanner(){if(!panner)throw Error('no HRTF here');return this.node('panner');}createBiquadFilter(){return this.node('filter');}createDynamicsCompressor(){return this.node('limiter');}createBuffer(channels,length,rate){const b={numberOfChannels:channels,length,sampleRate:rate,duration:length/rate,planes:Array.from({length:channels},()=>new Float32Array(length)),copyToChannel(p,c){this.planes[c].set(p);}};this.buffers.push(b);return b;}createBufferSource(){const n=this.node('source');n.start=(when,offset,duration)=>{n.when=when;n.offset=offset;n.duration=duration;};n.stop=()=>{n.stopped=true;};this.sources.push(n);return n;}async resume(){this.state='running';}async close(){this.state='closed';}advance(to){this.currentTime=to;for(const s of this.sources)if(!s.ended&&s.when+s.duration<=to){s.ended=true;s.onended?.();}}}
+ class Decoder{static async isConfigSupported(){return {supported};}constructor(options){this.options=options;this.state='unconfigured';this.chunks=[];this.decodeQueueSize=0;decoders.push(this);}configure(){if(configureError)throw Error('configuration failure');this.state='configured';}decode(chunk){if(lose(chunk.timestamp/10000))return;this.chunks.push(chunk);if(!hold)queueMicrotask(()=>this.emit(1));}emit(n=Infinity){for(const chunk of this.chunks.splice(0,n)){const out={numberOfChannels:2,numberOfFrames:480,sampleRate:48000,timestamp:chunk.timestamp,closed:false,copyTo(p){p.fill(.25);},close(){this.closed=true;}};data.push(out);this.options.output(out);}}async flush(){if(!hold)this.emit();}close(){this.state='closed';}}
  Object.assign(globalThis,{AudioContext:Context,webkitAudioContext:undefined,AudioDecoder:Decoder,EncodedAudioChunk:class{constructor(init){Object.assign(this,init);}}});
- const created=[];try{await run({contexts,decoders,data,async create(m=movie()){const a=await createNativeAudio(m);created.push(a);return a;}});}finally{created.forEach(a=>a.close());Object.assign(globalThis,saved);}
+ const created=[];try{await run({contexts,decoders,data,async create(m=movie(),options){const a=await createNativeAudio(m,options);created.push(a);return a;}});}finally{created.forEach(a=>a.close());Object.assign(globalThis,saved);}
 }
 test('signed little-endian PCM conversion honors view offset and interleaved channel order',()=>{
  const backing=new Uint8Array(40),bytes=backing.subarray(4,36),v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);[-2147483648,0,1073741824,2147483647,1,-1,536870912,-536870912].forEach((n,i)=>v.setInt32(i*4,n,true));const p=pcm32ToPlanes(bytes,4,2);near(p[0][0],-1);near(p[2][0],.5);near(p[3][1],-.25);assert.throws(()=>pcm32ToPlanes(bytes.subarray(1),4,2),/Truncated/);
@@ -22,8 +26,28 @@ test('timestamp scheduling is bounded by available video and master clock freeze
  c.advance(.06);near(a.clock(),.04);c.advance(10);near(a.clock(),.08);a.schedule(a.clock(),.2);near(a.clock(),.08);assert.equal(a.getDiagnostics().underruns,1);assert.ok(c.sources.at(-1).when>=10.02);c.advance(10.04);near(a.clock(),.1);
 }));
 test('pause/resume reschedules exact retained buffer offset without replaying prior audio',async()=>harness(async({create,contexts})=>{
- const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.045);near(a.pause(),.025);assert.ok(c.sources.every(s=>s.stopped||s.ended));const before=c.sources.length;c.advance(2);near(a.clock(),.025);a.schedule(.025,.1);const first=c.sources[before];near(first.offset,.005);near(first.when,2.02);near(first.duration,.005);
+ const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.045);near(a.pause(),.025);assert.ok(c.sources.every(s=>s.stopped||s.ended));const before=c.sources.length;c.advance(2);near(a.clock(),.025);a.schedule(.025,.1);const first=c.sources[before];near(first.offset,.005);near(first.when,2.02);assert.equal(frames(first),240);
 }));
+test('consecutive slices cover every output frame and every media frame exactly once',async()=>{for(const rate of [48000,44100])for(const from of [0,1.23456])await harness(async({create,contexts})=>{
+ const a=await create(movie([packed({rate})],3));a.seek(from);await a.unlock();await settle();const c=contexts[0];c.advance(173*128/rate);let ticks=0;
+ // 60 Hz ticks against 29.97 fps video, so slice edges fall anywhere inside packets.
+ for(;ticks<200&&a.clock()<2.9;ticks++){const at=a.clock();a.schedule(at,Math.round((Math.floor(at*30000/1001)+5)*1001/30000*1e6)/1e6);await settle();c.advance(c.currentTime+Math.round(rate/60/128)*128/rate);}
+ const s=c.sources;assert.ok(s.length>100);assert.equal(a.getDiagnostics().underruns,0);
+ const packet=x=>c.buffers.indexOf(x.buffer)*4096,media=x=>packet(x)+Math.round(x.offset*rate);
+ for(let i=1;i<s.length;i++){
+  const [p,n]=[s[i-1],s[i]],start=n.when*rate,end=(p.when+p.duration)*rate;
+  assert.ok(Math.abs(start-Math.round(start))<1e-4,`slice ${i} starts between frames at ${start}`);
+  assert.equal(Math.ceil(end),Math.round(start),`slice ${i} repeats or drops an output frame`);assert.equal(Math.round(end),Math.round(start));
+  assert.equal(media(n)-media(p),Math.round(start)-Math.round(p.when*rate),`slice ${i} jumps in the media`);
+ }
+});});
+test('the clock reaches the exact end of a 29.97 fps clip when its audio is longer',async()=>{for(const count of [59,60,61,62,63])await harness(async({create,contexts})=>{
+ const duration=count*1001/30000,a=await create(movie([packed()],duration));await a.unlock();await settle();const c=contexts[0];
+ for(let i=0;i<200&&a.clock()<duration-.000002;i++){a.schedule(a.clock(),duration);await settle();c.advance(c.currentTime+.016);}
+ // The player ends a clip only within 2 us of its duration; half a frame is 10 us.
+ assert.ok(Math.abs(a.clock()-duration)<.000002,`${count} frames: stopped at ${a.clock()} of ${duration}`);
+ assert.ok(c.sources.every(s=>(s.when+s.duration-.02)*48000<=Math.round(duration*48000)));
+});});
 test('mute and unmute change output gain without changing the media clock',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.07);const before=a.clock();a.setMuted(false);assert.equal(a.state.muted,false);near(a.clock(),before);a.setMuted(true);near(a.clock(),before);assert.equal(c.nodes[0].gain.value,0);
 }));
@@ -59,6 +83,21 @@ test('sustained PCM scheduling advances through completion with bounded queues a
 test('short edited tracks never schedule beyond trim even when trimmed decoded packets remain queued',async()=>harness(async({create,contexts})=>{
  const a=await create(movie([track({kind:'aac',count:10,duration:.035})],.2));await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);assert.ok(c.sources.every(s=>s.when+s.duration<=.055001));c.advance(.17);a.schedule(.15,.2);assert.ok(c.sources.every(s=>s.when+s.duration<=.055001));
 }));
+test('a decoder that silently loses packets leaves silence there and never stalls the clock',async()=>{
+ // First, middle, last, and more packets than may be outstanding at once.
+ for(const lost of [[0],[50],[199],Array.from({length:60},(_,i)=>i*3+10)])await harness(async({create,contexts})=>{
+  const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();const c=contexts[0];let steps=0;
+  for(;steps<200&&a.clock()<1.999998;steps++){a.schedule(a.clock(),2);await settle();c.advance(c.currentTime+.016);}
+  near(a.clock(),2);assert.ok(steps<135,`took ${steps} ticks`);assert.equal(a.getDiagnostics().underruns,0);
+  const heard=new Uint8Array(96000);for(const s of c.sources){const at=Math.round((s.when-.02)*48000);heard.fill(1,at,at+frames(s));}
+  for(let i=0;i<200;i++)assert.ok(heard.subarray(i*480,(i+1)*480).every(v=>v===(lost.includes(i)?0:1)),`packet ${i}`);
+ },{lose:i=>lost.includes(i)});
+});
+test('a packet that is merely late still holds the clock until a later one proves it lost',async()=>harness(async({create,decoders})=>{
+ const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();const d=decoders[0];
+ assert.equal(a.readyEnd(0),0);d.emit(4);near(a.readyEnd(0),.04);const late=d.chunks.shift();await settle();near(a.readyEnd(0),.04);near(a.readyEnd(.04),.04);
+ d.emit(1);near(a.readyEnd(.04),.06);assert.ok(late);assert.equal(a.getDiagnostics().pending,d.chunks.length);
+},{hold:true}));
 test('AudioContext suspension freezes at its actual media instant instead of rewinding to last schedule',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.07);near(a.clock(),.05);c.state='suspended';near(a.clock(),.05);assert.equal(a.ready,false);c.state='running';near(a.clock(),.05);
 }));
@@ -79,3 +118,53 @@ test('volume bounds and invalid values never produce invalid gain or change mute
  a.setVolume(.4);for(const value of [NaN,Infinity,-Infinity,undefined,null,'0.8'])a.setVolume(value);
  assert.equal(a.state.volume,.4);near(gain.value,.4);a.close();a.setVolume(.9);assert.equal(a.state.volume,.4);
 }));
+const both=()=>[track({kind:'aac'}),track({inputIndex:3})];
+test('state explains why spatial, or all, audio is missing from a clip',async()=>{
+ await harness(async({create})=>{
+  const reason=async(tracks,audioIssues)=>{const a=await create({...movie(tracks),audioIssues});assert.equal(a.state.fallback,false);assert.deepEqual(a.getDiagnostics().issues,[...new Set(audioIssues)]);assert.equal(a.getDiagnostics().reason,a.state.reason);return a.state.reason;};
+  const four='Four-channel audio has no supported spatial metadata.',asc='Missing AAC configuration.';
+  assert.equal(await reason(both(),[]),null);assert.equal(await reason(both(),['Unsupported audio codec.']),null,'an extra unusable track takes nothing away');
+  assert.equal(await reason([track({kind:'aac'})],[four]),four);assert.equal(await reason([],[asc,four,four]),`${asc} ${four}`);assert.equal(await reason([track()],[asc]),asc);
+  assert.equal(await reason([track()],[]),null);assert.match(await reason([track({kind:'aac'})],[]),/no spatial audio track/);assert.match(await reason([],[]),/no audio track/);
+  assert.match((await create(movie([]))).state.reason,/no audio track/);
+ });
+ await harness(async({create})=>{const a=await create(movie(both()));assert.equal(a.state.mode,'ambisonic');assert.match(a.state.reason,/cannot decode AAC/);},{supported:false});
+});
+test('a spatial track that fails while playing continues in stereo at the same media time',async()=>harness(async({create,contexts,decoders})=>{
+ const m=movie(both()),read=m.read;let refused=0,changes=0;m.read=(s,t,i)=>t===3&&i>=150?(refused++,Promise.reject(Object.assign(Error('could not read /home/me/Holiday.360'),{name:'NotReadableError'}))):read(s,t,i);
+ const a=await create(m,{onChange:()=>changes++});a.select('ambisonic',0);await a.unlock();await settle();const c=contexts[0];
+ let before=0;for(let i=0;i<200&&!a.state.fallback;i++){a.schedule(a.clock(),2);await settle();if(!a.state.fallback){c.advance(c.currentTime+.016);before=a.clock();}}
+ assert.ok(before>.3&&before<1);const s=a.state;assert.equal(s.mode,'stereo');assert.equal(s.available,true);assert.equal(s.failed,false);assert.equal(s.fallback,true);assert.equal(s.spatialMetadata,null);assert.deepEqual(s.modes,['stereo','ambisonic']);
+ assert.equal(s.reason,'Spatial audio failed (NotReadableError).');assert.ok(!/Holiday|home/.test(JSON.stringify(a.getDiagnostics())));
+ near(a.clock(),before);assert.ok(c.sources.every(x=>x.stopped||x.ended));const old=c.sources.length;assert.equal(decoders.length,1);
+ // Stereo is really heard, from that instant to the end, and nothing asks for spatial again.
+ for(let i=0;i<200&&a.clock()<1.999998;i++){await settle();a.schedule(a.clock(),2);c.advance(c.currentTime+.016);}
+ near(a.clock(),2);assert.ok(c.sources.slice(old).every(x=>x.buffer.numberOfChannels===2));
+ assert.equal(c.sources.slice(old).reduce((n,x)=>n+frames(x),0),96000-Math.round(before*48000));assert.equal(refused,1);assert.ok(changes>0);
+ // Only the user returns to spatial, which starts clean and may fail again.
+ assert.equal(a.select('ambisonic',.2),true);assert.equal(a.state.reason,null);assert.equal(a.state.fallback,false);assert.equal(a.state.mode,'ambisonic');
+ assert.equal(a.select('ambisonic',1.6),true);await settle();assert.equal(a.state.mode,'stereo');assert.equal(a.state.fallback,true);near(a.clock(),1.6);assert.equal(refused,2);
+}));
+test('when stereo fails too, audio stops with both reasons and no further attempts',async()=>harness(async({create,contexts})=>{
+ const m=movie(both());let reads=0;m.read=async()=>{reads++;throw Error('Local video input is closed.');};
+ const a=await create(m);a.select('ambisonic',.5);await a.unlock();for(let i=0;i<5;i++)await settle();
+ assert.equal(a.available,false);assert.equal(a.state.failed,true);assert.equal(a.state.fallback,false);assert.equal(reads,2);
+ assert.equal(a.state.reason,'Spatial audio failed (Local video input is closed). Stereo audio failed (Local video input is closed).');near(a.readyEnd(.5),2);assert.equal(contexts[0].sources.length,0);
+}));
+test('stereo failure never switches to spatial, and a lone spatial track fails with its reason',async()=>{
+ for(const [tracks,mode,label]of [[both(),'stereo','Stereo'],[[track()],'ambisonic','Spatial']])await harness(async({create})=>{
+  const m=movie(tracks);m.read=()=>Promise.reject(Object.assign(Error('x'),{name:'NotReadableError'}));const a=await create(m);await a.unlock();await settle();
+  assert.equal(a.state.mode,mode);assert.equal(a.state.failed,true);assert.equal(a.state.fallback,false);assert.equal(a.state.reason,`${label} audio failed (NotReadableError).`);
+ });
+});
+test('a spatial graph that cannot be built falls back before playback and on a mode change',async()=>harness(async({create,contexts})=>{
+ const early=await create(movie(both()));early.select('ambisonic',.4);await early.unlock();await settle();assert.equal(early.state.mode,'stereo');assert.equal(early.state.fallback,true);assert.equal(early.ready,true);assert.equal(early.state.reason,'Spatial audio failed (no HRTF here).');
+ early.schedule(.4,.5);assert.ok(contexts[0].sources.length>0);near(early.clock(),.4);
+ const late=await create(movie(both()));await late.unlock();await settle();assert.equal(late.select('ambisonic',.7),true);assert.equal(late.state.mode,'stereo');assert.equal(late.state.fallback,true);near(late.clock(),.7);
+ const lone=await create(movie([track()]));await assert.rejects(lone.unlock(),/Audio could not start/);assert.equal(lone.available,false);assert.match(lone.state.reason,/no HRTF here/);
+},{panner:false}));
+test('failure reasons never carry a file name or path',async()=>{
+ for(const [error,text]of [[Error('Truncated PCM audio.'),'Truncated PCM audio'],[Error('cannot open Holiday.360'),'Error'],[Error('C:\\\\clips\\\\Holiday'),'Error'],[Object.assign(Error('Holiday'),{name:'NotFoundError'}),'NotFoundError'],[TypeError('Holiday'),'TypeError'],[Object.assign(Error('x'),{name:'My Holiday'}),'Error'],[undefined,'Error'],[Error('a'.repeat(500)),'a'.repeat(120)]])await harness(async({create})=>{
+  const m=movie();m.read=()=>Promise.reject(error);const a=await create(m);await a.unlock();await settle();assert.equal(a.state.reason,`Spatial audio failed (${text}).`);
+ });
+});
