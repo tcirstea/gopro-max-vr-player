@@ -9,12 +9,12 @@ function movie(tracks=[track()],duration=2){const reads=[];return {audioTracks:t
 function packed({rate=48000,chunk=4096,seconds=3,...rest}={}){const count=Math.ceil(seconds*rate/chunk),at=i=>Math.round(i*chunk/rate*1e6);return {...track({count}),sampleRate:rate,duration:count*chunk/rate,samples:Array.from({length:count},(_,i)=>({offset:0,size:chunk*16,frames:chunk,timestamp:at(i),duration:at(i+1)-at(i),key:true})),...rest};}
 // Output frames a browser renders for one slice: ceil(start) up to ceil(end).
 const frames=(s,rate=48000)=>Math.ceil((s.when+s.duration)*rate-1e-6)-Math.ceil(s.when*rate-1e-6);
-async function harness(run,{supported=true,hold=false,configureError=false}={}){
+async function harness(run,{supported=true,hold=false,configureError=false,lose=()=>false}={}){
  const keys=['AudioContext','webkitAudioContext','AudioDecoder','EncodedAudioChunk'],saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),contexts=[],decoders=[],data=[];
  const param=()=>({value:0,setValueAtTime(value){this.value=value;}});
  class Node{constructor(type){this.type=type;this.connections=[];this.disconnects=0;this.gain=param();for(const k of ['position','forward','up'])for(const axis of ['X','Y','Z'])this[k+axis]=param();}connect(...args){this.connections.push(args);}disconnect(){this.disconnects++;}}
  class Context{constructor(){this.currentTime=0;this.state='suspended';this.nodes=[];this.buffers=[];this.sources=[];this.destination={};this.listener=new Node('listener');contexts.push(this);}node(type){const n=new Node(type);this.nodes.push(n);return n;}createGain(){return this.node('gain');}createChannelSplitter(){return this.node('splitter');}createPanner(){return this.node('panner');}createBuffer(channels,length,rate){const b={numberOfChannels:channels,length,sampleRate:rate,duration:length/rate,planes:Array.from({length:channels},()=>new Float32Array(length)),copyToChannel(p,c){this.planes[c].set(p);}};this.buffers.push(b);return b;}createBufferSource(){const n=this.node('source');n.start=(when,offset,duration)=>{n.when=when;n.offset=offset;n.duration=duration;};n.stop=()=>{n.stopped=true;};this.sources.push(n);return n;}async resume(){this.state='running';}async close(){this.state='closed';}advance(to){this.currentTime=to;for(const s of this.sources)if(!s.ended&&s.when+s.duration<=to){s.ended=true;s.onended?.();}}}
- class Decoder{static async isConfigSupported(){return {supported};}constructor(options){this.options=options;this.state='unconfigured';this.chunks=[];this.decodeQueueSize=0;decoders.push(this);}configure(){if(configureError)throw Error('configuration failure');this.state='configured';}decode(chunk){this.chunks.push(chunk);if(!hold)queueMicrotask(()=>this.emit(1));}emit(n=Infinity){for(const chunk of this.chunks.splice(0,n)){const out={numberOfChannels:2,numberOfFrames:480,sampleRate:48000,timestamp:chunk.timestamp,closed:false,copyTo(p){p.fill(.25);},close(){this.closed=true;}};data.push(out);this.options.output(out);}}async flush(){if(!hold)this.emit();}close(){this.state='closed';}}
+ class Decoder{static async isConfigSupported(){return {supported};}constructor(options){this.options=options;this.state='unconfigured';this.chunks=[];this.decodeQueueSize=0;decoders.push(this);}configure(){if(configureError)throw Error('configuration failure');this.state='configured';}decode(chunk){if(lose(chunk.timestamp/10000))return;this.chunks.push(chunk);if(!hold)queueMicrotask(()=>this.emit(1));}emit(n=Infinity){for(const chunk of this.chunks.splice(0,n)){const out={numberOfChannels:2,numberOfFrames:480,sampleRate:48000,timestamp:chunk.timestamp,closed:false,copyTo(p){p.fill(.25);},close(){this.closed=true;}};data.push(out);this.options.output(out);}}async flush(){if(!hold)this.emit();}close(){this.state='closed';}}
  Object.assign(globalThis,{AudioContext:Context,webkitAudioContext:undefined,AudioDecoder:Decoder,EncodedAudioChunk:class{constructor(init){Object.assign(this,init);}}});
  const created=[];try{await run({contexts,decoders,data,async create(m=movie()){const a=await createNativeAudio(m);created.push(a);return a;}});}finally{created.forEach(a=>a.close());Object.assign(globalThis,saved);}
 }
@@ -83,6 +83,21 @@ test('sustained PCM scheduling advances through completion with bounded queues a
 test('short edited tracks never schedule beyond trim even when trimmed decoded packets remain queued',async()=>harness(async({create,contexts})=>{
  const a=await create(movie([track({kind:'aac',count:10,duration:.035})],.2));await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);assert.ok(c.sources.every(s=>s.when+s.duration<=.055001));c.advance(.17);a.schedule(.15,.2);assert.ok(c.sources.every(s=>s.when+s.duration<=.055001));
 }));
+test('a decoder that silently loses packets leaves silence there and never stalls the clock',async()=>{
+ // First, middle, last, and more packets than may be outstanding at once.
+ for(const lost of [[0],[50],[199],Array.from({length:60},(_,i)=>i*3+10)])await harness(async({create,contexts})=>{
+  const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();const c=contexts[0];let steps=0;
+  for(;steps<200&&a.clock()<1.999998;steps++){a.schedule(a.clock(),2);await settle();c.advance(c.currentTime+.016);}
+  near(a.clock(),2);assert.ok(steps<135,`took ${steps} ticks`);assert.equal(a.getDiagnostics().underruns,0);
+  const heard=new Uint8Array(96000);for(const s of c.sources){const at=Math.round((s.when-.02)*48000);heard.fill(1,at,at+frames(s));}
+  for(let i=0;i<200;i++)assert.ok(heard.subarray(i*480,(i+1)*480).every(v=>v===(lost.includes(i)?0:1)),`packet ${i}`);
+ },{lose:i=>lost.includes(i)});
+});
+test('a packet that is merely late still holds the clock until a later one proves it lost',async()=>harness(async({create,decoders})=>{
+ const a=await create(movie([track({kind:'aac'})]));await a.unlock();await settle();const d=decoders[0];
+ assert.equal(a.readyEnd(0),0);d.emit(4);near(a.readyEnd(0),.04);const late=d.chunks.shift();await settle();near(a.readyEnd(0),.04);near(a.readyEnd(.04),.04);
+ d.emit(1);near(a.readyEnd(.04),.06);assert.ok(late);assert.equal(a.getDiagnostics().pending,d.chunks.length);
+},{hold:true}));
 test('AudioContext suspension freezes at its actual media instant instead of rewinding to last schedule',async()=>harness(async({create,contexts})=>{
  const a=await create();await a.unlock();await settle();const c=contexts[0];a.schedule(0,.15);c.advance(.07);near(a.clock(),.05);c.state='suspended';near(a.clock(),.05);assert.equal(a.ready,false);c.state='running';near(a.clock(),.05);
 }));

@@ -16,13 +16,13 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   if(track.kind==='pcm-s32le')tracks.push(track);
   else if(globalThis.AudioDecoder&&globalThis.EncodedAudioChunk){try{if((await AudioDecoder.isConfigSupported(track.config)).supported)tracks.push(track);}catch{/* Unsupported AAC does not prevent video or spatial PCM. */}}
  }
- let selected=tracks.find(t=>t.mode==='stereo')||tracks.find(t=>t.mode==='mono')||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,pending=0,done=false,queue=[],time=0,muted=true,volume=1,rotation=null;
+ let selected=tracks.find(t=>t.mode==='stereo')||tracks.find(t=>t.mode==='mono')||tracks[0],context=null,gain=null,spatial=null,decoder=null,closed=false,failed=false,generation=0,reading=false,index=0,inputs=[],done=false,queue=[],time=0,muted=true,volume=1,rotation=null;
  let anchor=null,scheduledEnd=0;const sources=new Set();
  const stats={decodedPackets:0,scheduledBuffers:0,underruns:0,maxQueuedBuffers:0,maxPending:0};
  const state=()=>({available:!!selected&&!failed&&!closed,mode:selected?.mode||'unavailable',modes:tracks.map(t=>t.mode),muted,volume,contextState:context?.state||'not-started',failed,spatialMetadata:selected?.spatial?{order:1,ordering:'ACN',normalization:'SN3D'}:null});
  function stop(){for(const s of sources){try{s.stop();}catch{}s.disconnect();}sources.clear();anchor=null;scheduledEnd=time;}
  function closeDecoder(){if(decoder&&decoder.state!=='closed')decoder.close();decoder=null;}
- function fail(){if(closed||failed)return;failed=true;stop();closeDecoder();queue=[];pending=0;onChange();}
+ function fail(){if(closed||failed)return;failed=true;stop();closeDecoder();queue=[];inputs=[];onChange();}
  function ensureContext(){
   if(context)return;
   context=new Context({latencyHint:'interactive',sampleRate:selected.sampleRate});gain=context.createGain();gain.gain.value=muted?0:volume;gain.connect(context.destination);
@@ -36,7 +36,9 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
  function configure(g){
   if(selected.kind!=='aac')return;
   decoder=new AudioDecoder({output(data){
-   if(g!==generation||closed||failed){data.close();return;}pending=Math.max(0,pending-1);
+   if(g!==generation||closed||failed){data.close();return;}
+   // An output also settles any earlier input the decoder dropped without a word.
+   do inputs.shift();while(inputs[0]<data.timestamp+1000);
    try{if(data.numberOfChannels!==selected.channels||data.sampleRate!==selected.sampleRate)throw new Error('Unexpected decoded audio format.');const planes=Array.from({length:data.numberOfChannels},(_,c)=>{const p=new Float32Array(data.numberOfFrames);data.copyTo(p,{planeIndex:c,format:'f32-planar'});return p;});push(planes,data.timestamp/1e6,data.sampleRate);}catch{fail();}finally{data.close();}pump(g);
   },error(){if(g===generation)fail();}});decoder.configure(selected.config);decoder.ondequeue=()=>pump(g);
  }
@@ -44,29 +46,26 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   if(reading||closed||failed||!selected||!context||g!==generation)return;
   reading=true;
   (async()=>{try{
-   while(g===generation&&!closed&&!failed&&index<selected.samples.length&&pending<MAX_PENDING&&queue.length+pending<64&&(queue.at(-1)?.end??time)<time+DECODE_AHEAD&&(decoder?.decodeQueueSize||0)<8){
+   while(g===generation&&!closed&&!failed&&index<selected.samples.length&&inputs.length<MAX_PENDING&&queue.length+inputs.length<64&&(queue.at(-1)?.end??time)<time+DECODE_AHEAD&&(decoder?.decodeQueueSize||0)<8){
     const packetIndex=index++,sample=selected.samples[packetIndex],track=selected;
     const bytes=await movie.read(sample,track.inputIndex,packetIndex);if(g!==generation||closed||failed)return;
-    if(track.kind==='aac'){pending++;stats.maxPending=Math.max(stats.maxPending,pending);decoder.decode(new EncodedAudioChunk({type:'key',timestamp:sample.timestamp,duration:sample.duration,data:bytes}));}
+    if(track.kind==='aac'){inputs.push(sample.timestamp);stats.maxPending=Math.max(stats.maxPending,inputs.length);decoder.decode(new EncodedAudioChunk({type:'key',timestamp:sample.timestamp,duration:sample.duration,data:bytes}));}
     else push(pcm32ToPlanes(bytes,track.channels,sample.frames),sample.timestamp/1e6,track.sampleRate);
    }
    if(index===selected.samples.length&&!done&&g===generation&&!closed&&!failed){if(decoder)await decoder.flush();if(g===generation)done=true;}
   }catch{if(g===generation)fail();}finally{if(g===generation)reading=false;}})();
  }
  function seek(seconds){
-  if(closed)return;generation++;stop();closeDecoder();queue=[];pending=0;reading=false;done=false;time=seconds;scheduledEnd=seconds;
+  if(closed)return;generation++;stop();closeDecoder();queue=[];inputs=[];reading=false;done=false;time=seconds;scheduledEnd=seconds;
   if(!selected||failed)return;
   let low=0,high=selected.samples.length;while(low<high){const mid=(low+high)>>1;if((selected.samples[mid].timestamp+selected.samples[mid].duration)/1e6<=time)low=mid+1;else high=mid;}index=Math.max(0,low-(selected.kind==='aac'?2:0));
   if(context){try{configure(generation);pump();}catch{fail();}}
  }
  function readyEnd(at=time){
-  if(!selected||failed)return movie.duration;
-  if(at>=selected.duration-.000002)return movie.duration; // Preserve the full video when its audio track is shorter.
-  let end=at;
-  const firstStart=Math.max(0,selected.samples[0]?.timestamp/1e6||0);if(end<firstStart)end=firstStart;
-  for(const item of queue){if(item.end<=end+.000002)continue;if(item.start>end+.000025)break;end=item.end;}
-  if(done&&end>=selected.duration-.000025)return movie.duration;
-  return Math.min(end,movie.duration);
+  if(!selected||failed||at>=selected.duration-.000002)return movie.duration; // Preserve the full video when its audio track is shorter.
+  // Audio is decoded in order, so anything missing before the last queued buffer,
+  // or anywhere once decoding is done, never arrives. It is silence, not a stall.
+  return done?movie.duration:Math.min(movie.duration,Math.max(at,selected.samples[0]?.timestamp/1e6||0,queue.at(-1)?.end||0));
  }
  function clock(){if(!anchor)return time;return Math.min(scheduledEnd,anchor.media+Math.max(0,context.currentTime-anchor.context));}
  function pause(at=clock()){time=at;stop();return time;}
@@ -93,12 +92,10 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
    source.start((base+from)/rate,(from-first)/rate,(to-from-EARLY_STOP)/rate);stats.scheduledBuffers++;next=to;
    if(next>=last)break;
   }
-  // Reaching limit's frame reaches limit. Stopping up to half a frame short
-  // would leave the clock just before the end of the clip, which then never ends.
-  let cursor=next>=frame(limit)?limit:next/rate;
-  // Audio-free head/tail intervals are real timeline silence, not stalls.
-  if(next>=frame(selected.duration)||time<Math.max(0,selected.samples[0]?.timestamp/1e6||0))cursor=limit;
-  scheduledEnd=Math.max(scheduledEnd,cursor);
+  // Everything before limit is now scheduled or known silence (readyEnd). Use
+  // limit itself, not its frame: up to half a frame short of the end of the clip,
+  // the clock would stop there and playback would never end.
+  scheduledEnd=Math.max(scheduledEnd,limit);
  }
  return {
   get available(){return !!selected&&!failed&&!closed;},get state(){return state();},get ready(){return !!context&&context.state==='running';},
@@ -108,7 +105,7 @@ export async function createNativeAudio(movie,{onChange=()=>{}}={}){
   setVolume(value){if(closed||!Number.isFinite(value))return;volume=Math.max(0,Math.min(1,value));if(gain)gain.gain.setValueAtTime(muted?0:volume,context.currentTime);onChange();},
   setViewRotation(value){rotation=value;spatial?.setViewRotation(value);},
   select(mode,at){const next=tracks.find(t=>t.mode===mode);if(!next||closed)return false;stop();spatial?.close();spatial=null;selected=next;failed=false;try{if(context&&selected.mode==='ambisonic'){spatial=createSpatialAudio(context,gain);if(rotation)spatial.setViewRotation(rotation);}seek(at);}catch{fail();return false;}onChange();return !failed;},
-  getDiagnostics(){return {...state(),sampleRate:selected?.sampleRate||null,channels:selected?.channels||null,queuedBuffers:queue.length,pending,scheduledEnd,clock:clock(),done,...stats};},
+  getDiagnostics(){return {...state(),sampleRate:selected?.sampleRate||null,channels:selected?.channels||null,queuedBuffers:queue.length,pending:inputs.length,scheduledEnd,clock:clock(),done,...stats};},
   close(){if(closed)return;closed=true;generation++;stop();closeDecoder();queue=[];spatial?.close();gain?.disconnect();if(context)context.close().catch(()=>{});}
  };
 }
