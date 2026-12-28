@@ -187,3 +187,13 @@ test('close when already closed does not invoke dialog.close or steal focus back
  assert.equal(closes,1);assert.equal(h.document.activeElement,other,'repeated close must not steal focus back');
  delete globalThis.document;
 });
+
+test('one finished preview redraws only its own picture',()=>{
+ const h=harness(3);h.state.generateThumbnails=true;h.browser.open();
+ const [first,second]=h.el('playlist-items').children.map(node=>node.children[0]);first.width=1;second.width=1; // A redraw would restore the size.
+ h.state.items[1].thumbnail={width:320,height:105};h.state.items[1].thumbnailDone=true;h.state.version++;h.browser.render();
+ assert.equal(first.width,1);assert.equal(second.width,320);
+ h.el('playlist-layout').click();h.state.items[0].thumbnailDone=true;h.state.version++;h.browser.render();
+ assert.equal(first.width,320);assert.equal(first.labels.at(-1)[0],'No supported preview');
+ delete globalThis.document;
+});

@@ -1,6 +1,6 @@
 // Original, bounded ISO-BMFF sample demuxer. Metadata inspection skips video payload.
 import {readMovie, children, descend} from './inspect.js';
-import {createChunkedInput} from './chunked-input.js';
+import {createChunkedInput,LARGE_FILE_CHUNK_BYTES} from './chunked-input.js';
 import {demuxAudioTracks} from './audio-demux.js';
 import {telemetrySamples} from './max-stabilization.js';
 const MAX_SAMPLES=1_000_000, MAX_SAMPLE_BYTES=32*1024*1024;
@@ -38,11 +38,15 @@ export function createMovieInput(file,tracks=[]){
  if(file.size>SMALL_FILE_PRELOAD_BYTES){
   const input=createChunkedInput(file,{tracks});
   let preparation=null;
-  // A one-byte demand warms just the first video chunk. No sample-table
-  // lookahead or second chunk is requested until the movie is promoted.
+  // One-byte demands warm the first 64 MiB of video, one chunk at a time. No
+  // sample-table lookahead is requested until the movie is promoted.
+  async function warm(){
+   const first=tracks[0]?.samples[0]?.offset||0,start=first-first%LARGE_FILE_CHUNK_BYTES,end=Math.min(file.size,start+SMALL_FILE_PRELOAD_BYTES);
+   for(let offset=first;offset<end;offset+=LARGE_FILE_CHUNK_BYTES-offset%LARGE_FILE_CHUNK_BYTES)await input.read({offset,size:1},0,0,false);
+  }
   function prepare(){
    if(preparation)return preparation;
-   const job=input.read({offset:tracks[0]?.samples[0]?.offset||0,size:1},0,0,false).then(()=>{if(preparation===job)preparation=null;},error=>{if(preparation===job)preparation=null;throw error;});
+   const job=warm().then(()=>{if(preparation===job)preparation=null;},error=>{if(preparation===job)preparation=null;throw error;});
    return preparation=job;
   }
   return {prepare,read:(...args)=>input.read(...args),cancelTrack:input.cancelTrack,reset(){preparation=null;input.reset();},close(){preparation=null;input.close();},getReadDiagnostics:()=>[input.getDiagnostics()],getInputState:()=>({...input.getInputState(),preloadLimitBytes:SMALL_FILE_PRELOAD_BYTES})};

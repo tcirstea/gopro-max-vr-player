@@ -33,12 +33,18 @@ export function createPlaylistBrowser({getState, onSelect, onSort, onDirection})
     button.addEventListener('click', () => { close(); onSelect(item.id); });
     return {button, preview, date};
   }
-  function paintCell({button, preview, date}, item, state) {
+  function paintCell(cell, item, state) {
+    const {button, preview, date} = cell;
     button.setAttribute('aria-current', String(item.id === state.selectedId));
     date.textContent = playlistDate(item.dateTaken);
     // Widen the drawing surface as well as its CSS box. A fixed 16:9 canvas
     // would otherwise keep wide native previews small inside the larger box.
-    const large = !grid && state.doubleHeightRows;
+    const large = !grid && !!state.doubleHeightRows;
+    // One clip's update repaints the whole page: leave pictures that did not change alone.
+    const label = item.thumbnailDone ? 'No supported preview' : state.generateThumbnails ? 'Preview pending' : 'Generation off';
+    const shown = item.thumbnail || label;
+    if (cell.shown === shown && cell.large === large) return;
+    cell.shown = shown; cell.large = large;
     preview.width = large ? 640 : 320; preview.height = large ? 280 : 180;
     const context = preview.getContext('2d');
     context.fillStyle = '#172c30'; context.fillRect(0, 0, preview.width, preview.height);
@@ -48,7 +54,7 @@ export function createPlaylistBrowser({getState, onSelect, onSort, onDirection})
       context.drawImage(item.thumbnail, (preview.width - w) / 2, (preview.height - h) / 2, w, h);
     } else {
       context.fillStyle = '#a5babc'; context.font = `${large ? 24 : 16}px sans-serif`; context.textAlign = 'center';
-      context.fillText(item.thumbnailDone ? 'No supported preview' : state.generateThumbnails ? 'Preview pending' : 'Generation off', preview.width / 2, preview.height / 2 + 5);
+      context.fillText(label, preview.width / 2, preview.height / 2 + 5);
     }
   }
   function render(opening = false) {

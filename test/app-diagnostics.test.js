@@ -26,7 +26,7 @@ test('native diagnostics stay local and source changes clear buffering and diagn
  callbacks.onState({playing:true,buffering:true,preparing:true,currentTime:0,duration:20});
  assert.match(element('playback-state').textContent,/Preparing this short clip/);
  callbacks.onState({playing:true,buffering:true,preparing:true,inputStrategy:'chunked-prefetch',currentTime:0,duration:20});
- assert.match(element('playback-state').textContent,/Preparing 64 MiB playback buffers/);
+ assert.match(element('playback-state').textContent,/Loading the first pictures/);
  callbacks.onState({playing:true,buffering:true,currentTime:1,duration:20});
  assert.match(element('playback-state').textContent,/Buffering paired/);
  assert.equal(element('status').textContent,generalStatus);
@@ -34,6 +34,7 @@ test('native diagnostics stay local and source changes clear buffering and diagn
  assert.deepEqual(downloads,[{name:'max-playback-diagnostics.json',url:'blob:local-report'}]);
  const text=await exported.text(),report=JSON.parse(text);
  assert.deepEqual(report.playback,snapshot);
+ assert.equal(report.playlist,null);assert.deepEqual(Object.keys(report),['reportFormat','privacy','playback','playlist']);
  assert.equal(text.includes('PRIVATE-FOOTAGE'),false);
  timers.forEach(fn=>fn());assert.deepEqual(revoked,['blob:local-report']);
  element('demo').handlers.click();

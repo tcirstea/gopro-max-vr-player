@@ -434,3 +434,23 @@ All 598 tests passed on Node 24.24.0. JavaScript syntax checks and `git diff --c
 - A simulated two-second device resume used to block Next. It now starts the new clip. A device that never resumes releases the pending request after five seconds and leaves Play available.
 - Rounding each slice start to a device frame shifted the resampling phase. The scheduler now keeps source-frame start times. Tests check consecutive output frames at 48 and 44.1 kHz in both directions, 11.025 to 96 kHz, and one-frame slices at 48 to 24 kHz.
 - Two original MAX recordings passed offline checks with simulated 48 and 44.1 kHz devices. All four channels before resampling matched FFmpeg through the shared endpoint. The modeled output intervals had no missing or repeated frames. This does not validate browser resampling quality or physical headset playback.
+
+## Faster clip opening (2026-12-28)
+
+Report: on macOS, opening files, loading a playlist and switching clips felt much slower than before.
+
+**Cause found:** since 1920c89 (2026-10-28), files above 64 MiB needed a whole 64 MiB chunk before the first picture, and the next 64 MiB chunk was read at the same time. The first picture therefore waited for up to 128 MiB. PRs #1 to #5 did not change this: 7001711, 806812b, b219a97, 4b5f38b and 9bf9c6b measured the same. An independent review by dot also found no regression in them. **The reported change on the Mac is therefore not explained yet.**
+
+Method: Chrome 159 on Linux, headless, eight synthetic sparse `.360` files of 2.2 to 4.0 GB, a stand-in HEVC and AAC decoder, no texture upload, and a storage model that shares its bandwidth between reads. Medians of 5 runs, milliseconds, 9bf9c6b to this change:
+
+| Storage | File picker to first picture | Playlist switch to first picture |
+| --- | --- | --- |
+| Not limited | 362 to 129 | 230 to 102 |
+| 400 MB/s | 618 to 190 | 487 to 121 |
+| 90 MB/s | 1836 to 299 | 1668 to 256 |
+| 12 MB/s | 11820 to 992 | 11370 to 2089 |
+
+- Twenty seconds of playback after a switch had no pauses at 90 MB/s in stereo and spatial mode. At 12 MB/s there was one brief pause, where 9bf9c6b had none after its 11-second start.
+- Chunks of 4, 8 and 16 MiB were compared; 8 MiB was as fast as 4 MiB on fast storage.
+- New tests cover lookahead depth and order, demand priority, eviction, large samples, single metadata reads, preview and metadata scheduling, reuse of a prepared clip, and start-up timings.
+- **Not tested:** macOS, real HEVC or AAC decoding, real GPU uploads, real audio devices, a headset, other browsers.

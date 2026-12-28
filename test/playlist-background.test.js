@@ -235,3 +235,31 @@ test('background thumbnails wait while a browser video is loading and start once
  const video=h.el('video');video.readyState=2;video.videoWidth=320;video.videoHeight=180;video.duration=10;video.emit('loadeddata');await flush();
  assert.equal(h.previews.length,2,'thumbnails run once browser video finishes loading paused');
 });
+
+test('previews wait until the opened clip has its first picture data, or has failed', async () => {
+  for (const outcome of ['picture', 'error']) {
+    const h = setup(), state = {playing: false, buffering: false, currentTime: 0, duration: 10};
+    const create = h.context.createNativePlayer;
+    h.context.createNativePlayer = async (file, options) => { options.onState({...state, preparing: true}); return create(file, options); };
+    await h.context.setPlaylist(files); await flush();
+    assert.equal(h.previews.length, 0, 'a preview would share the disk and decoder with the clip being opened');
+    if (outcome === 'picture') h.players[0].options.onState({...state, preparing: false});
+    else h.players[0].options.onError(new Error('Synthetic decoder failure'));
+    await flush();
+    assert.equal(h.previews.length, 2);
+  }
+});
+
+test('playlist metadata is read two clips at a time and leaves the dropdown alone until the order changes', async () => {
+  const many = Array.from({length: 5}, (_, i) => ({name: `${i}.360`, size: 100 - i})), jobs = [];
+  let active = 0, peak = 0;
+  const h = setup({metadata: () => { peak = Math.max(peak, ++active); const job = deferred(); jobs.push(job); return job.promise.then(() => { active--; return {}; }); }});
+  let rebuilds = 0; const select = h.el('playlist-select'); select.replaceChildren = (...children) => { rebuilds++; select.children = children; };
+  await h.context.setPlaylist(many); await flush();
+  assert.equal(jobs.length, 2); assert.equal(h.previews.length, 0);
+  const built = rebuilds;
+  for (let i = 0; i < many.length; i++) { jobs[i].resolve(); await flush(); }
+  assert.equal(jobs.length, 5); assert.equal(peak, 2); assert.equal(h.previews.length, 5);
+  await h.context.selectClip(2, false); await flush(); assert.equal(rebuilds, built, 'metadata and selection keep the same options');
+  h.context.sortPlaylist('size'); assert.equal(rebuilds, built + 1); assert.equal(select.children[0].textContent, '5. 4.360');
+});

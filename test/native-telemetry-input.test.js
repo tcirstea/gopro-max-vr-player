@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createNativePlayer} from '../src/native-player.js';
 import {demuxNative} from '../src/native-demux.js';
 import {parseGpmfOrientation} from '../src/gpmf.js';
+import {LARGE_FILE_CHUNK_BYTES} from '../src/chunked-input.js';
 
 const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.writeUInt32BE(p.length+8);h.write(type,4);return Buffer.concat([h,p]);};
 const words=(...v)=>{const b=Buffer.alloc(v.length*4);v.forEach((x,i)=>b.writeUInt32BE(x,i*4));return b;};
@@ -31,7 +32,7 @@ function fixture({large=true,delayChunks=false,withAudio=false,lastPacket=25}={}
   const packetIndex=packets.findIndex(p=>p.offset===start&&p.offset+p.data.length===end);
   if(packetIndex>=0){exactReads.push(packetIndex);if(packetIndex>0)return new Promise(()=>{});}
   const produce=()=>{const data=new Uint8Array(end-start);for(const [offset,bytes] of regions){const a=Math.max(start,offset),b=Math.min(end,offset+bytes.length);if(b>a)data.set(bytes.subarray(a-offset,b-offset),a-start);}return data.buffer;};
-  if(delayChunks&&end-start>=64*1024*1024)return new Promise(resolve=>pendingChunks.push(()=>resolve(produce())));
+  if(delayChunks&&end-start>=LARGE_FILE_CHUNK_BYTES)return new Promise(resolve=>pendingChunks.push(()=>resolve(produce())));
   return Promise.resolve(produce());
  }};}};
 }

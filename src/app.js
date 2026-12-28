@@ -57,6 +57,10 @@ function applyNativePreferences(player){
 let renderer,graphicsLost=false,objectURL=null,generation=0,pendingFile=null,nativePlayer=null,nativeTime=0,nativeAdvancing=false;
 let playlist=[],playlistIndex=-1,playWhenReady=false,playlistEpoch=0,playlistVersion=0,playlistSort='added',playlistDescending=false;
 let previewAbort=null,previewRunning=false,mediaOpening=false,pendingPlayback=0,pageStored=false;
+// The clip whose first picture is still loading. Previews must not share the disk or decoder with it.
+let pictureWait=0;
+// How long reading the playlist's metadata took, for the diagnostics report.
+let playlistTiming=null;
 let relativeSeek=null,transportRevision=0,mediaReadyCallback=null,mediaStartTime=null,browserReady=false;
 const seekDurations=new WeakMap();
 function completeMediaReady(ready){const callback=mediaReadyCallback;mediaReadyCallback=null;callback?.(ready);}
@@ -90,7 +94,7 @@ function isPlaying(){return !!(nativePlayer?.playing||(!video.paused&&objectURL)
 // What the next clip should inherit. A native play() first waits for its audio context, so `playing` alone misses it.
 function playIntent(){return relativeSeek?relativeSeek.playing:isPlaying()||playWhenReady||(!!nativePlayer&&pendingPlayback>0);}
 function schedulePreviews(){
- if(!preferences.generateThumbnails||pageStored||relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||playWhenReady||(!!objectURL&&!browserReady)||isPlaying()||!playlist.length)return;
+ if(!preferences.generateThumbnails||pageStored||pictureWait===generation||relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||playWhenReady||(!!objectURL&&!browserReady)||isPlaying()||!playlist.length)return;
  const epoch=playlistEpoch;
  previewRunning=true;previewAbort=new AbortController();const signal=previewAbort.signal;
  (async()=>{
@@ -104,8 +108,10 @@ function schedulePreviews(){
  })();
 }
 async function enrichPlaylist(epoch){
- for(const item of playlist.slice()){
-  if(epoch!==playlistEpoch)return;
+ // Two readers at a time: each clip needs a few small reads that mostly wait on the disk.
+ const items=playlist.slice(),startedAt=window.performance?.now();let next=0;playlistTiming=null;
+ async function reader(){while(next<items.length){
+  const item=items[next++];
   try{Object.assign(item,await readPlaylistMetadata(item.file));}catch{}
   if(epoch!==playlistEpoch)return;
   item.metadataDone=true;playlistVersion++;
@@ -117,7 +123,10 @@ async function enrichPlaylist(epoch){
     playlistIndex=playlist.findIndex(entry=>entry.id===selected);syncPlaylist();updateNextPreload();
    }else playlistBrowser.render();
   }else playlistBrowser.render();
- }
+ }}
+ await Promise.all([reader(),reader()]);
+ if(epoch!==playlistEpoch)return;
+ playlistTiming={clips:items.length,metadataMilliseconds:window.performance?.now()-startedAt};
  schedulePreviews();
 }
 function sortPlaylist(key,descending=playlistDescending){
@@ -133,12 +142,15 @@ function selectPlaylistItem(id,{hideControls=true}={}){
  if(hideControls){$('viewer').classList?.add('controls-hidden');$('canvas').focus?.();fullscreenControls.hide();}
  return selectClip(index,true);
 }
+// Rebuilding the options closes an open dropdown, so only do it when the clips or their order change.
+let optionOrder='';
 function syncPlaylist(){
  $('previous').disabled=playlistIndex<=0;
  $('next').disabled=playlistIndex<0||playlistIndex>=playlist.length-1;
  $('playlist').hidden=playlist.length===0;
  $('playlist-position').textContent=playlist.length?`${playlistIndex+1} / ${playlist.length}`:'';
- $('playlist-select').replaceChildren(...playlist.map((item,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=`${item.added}. ${item.name}`;return option;}));
+ const order=playlist.map(item=>item.id).join();
+ if(order!==optionOrder){optionOrder=order;$('playlist-select').replaceChildren(...playlist.map((item,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=`${item.added}. ${item.name}`;return option;}));}
  $('playlist-select').value=String(playlistIndex);$('open-playlist').disabled=!playlist.length;playlistBrowser.render();
 }
 function setPlaylist(files){
@@ -150,8 +162,8 @@ function setPlaylist(files){
 function selectClip(index,autoplay=playIntent(),automatic=false,seekOptions=null){
  if(!Number.isInteger(index)||index<0||index>=playlist.length)return;
  if(!seekOptions)cancelRelativeSeek();transportRevision++;
- const item=playlist[index],prepared=automatic?nextClipPreload.take(item.id,item.file):null;
- if(!automatic)nextClipPreload.cancel();
+ // However this clip was reached, use its input if it is already prepared. take() drops any other.
+ const item=playlist[index],prepared=nextClipPreload.take(item.id,item.file);
  playlistIndex=index;playWhenReady=!!autoplay;syncPlaylist();
  return openFile(item.file,{prepared,preserveFrame:automatic||!!seekOptions,...seekOptions});
 }
@@ -257,30 +269,31 @@ async function openFile(file,{prepared=null,preserveFrame=false,initialTime=null
  if(graphicsLost){prepared?.close();onReady?.(false);return;}
  completeMediaReady(false);mediaStartTime=initialTime;mediaReadyCallback=onReady;
  nextClipPreload.cancel();preloadResumeAfter=null;latestPlayback=null;stopPreview();mediaOpening=true;pendingPlayback=0;const current=++generation;let ended=false;clearMedia({preserveFrame});$('filename').textContent=file.name;$('metadata').textContent='';status('Inspecting local container metadata…');
+ const startedAt=window.performance?.now();
  try{const info=prepared?.info||await inspectFile(file,{allowBrowser:true});if(current!==generation)return;
  $('metadata').textContent=info.browserFallback?`${(file.size/1024/1024).toFixed(1)} MiB · Container and codecs checked by the browser.`:`${(file.size/1024/1024).toFixed(1)} MiB · Container brand: ${info.brand||'unknown'}\n`+info.tracks.map((t,i)=>`Track ${i+1}: ${t.type} / ${t.codec}${t.width?` / ${t.width} × ${t.height}`:''}`).join('\n');
  if(info.nativeCandidate){
   if(!renderer)throw new Error('WebGL is required for native playback.');
   status('Native dual-track candidate detected. Checking HEVC decoders and loading paired frames locally…');
   const preparedMovie=prepared?.movie;prepared=null;
-  const player=await createNativePlayer(file,{autoTick:false,preparedMovie,initialTime:initialTime??0,
+  const player=await createNativePlayer(file,{autoTick:false,preparedMovie,startedAt,initialTime:initialTime??0,
    onFrames(a,b,options){if(current!==generation)return;renderer.setMaxSources(a,b,options);$('source').textContent='LOCAL MAX · EXPERIMENTAL EAC';$('view-title').textContent='Your point of view';syncViewHelp();},
-   onState(state){if(current!==generation)return;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Preparing 64 MiB playback buffers in local memory…':'Preparing this short clip in local memory…'):state.buffering?(state.audio?.available&&(state.audio.contextState==='suspended'||state.audio.contextState==='interrupted')?'Audio device suspended… Click the video to resume, or pause and press Play again.':'Buffering paired video frames… Playback time is held until frames are ready.'):state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
-   onError(error){if(current===generation){completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);}}
+   onState(state){if(current!==generation)return;pictureWait=state.preparing?current:0;nativeTime=state.currentTime;nativeAdvancing=state.playing&&!state.buffering&&!state.preparing;playbackStatus(relativeSeek?'Seeking across the playlist…':state.preparing?(state.inputStrategy==='chunked-prefetch'?'Loading the first pictures into local memory…':'Preparing this short clip in local memory…'):state.buffering?(state.audio?.available&&(state.audio.contextState==='suspended'||state.audio.contextState==='interrupted')?'Audio device suspended… Click the video to resume, or pause and press Play again.':'Buffering paired video frames… Playback time is held until frames are ready.'):state.playing?`Playing locally · ${audioStatus(state.audio)}`:'');$('play').textContent=(relativeSeek?relativeSeek.playing:state.playing||pendingPlayback>0)?'Pause':'Play';if(state.playing)stopPreview();else schedulePreviews();if(state.currentTime<state.duration)updateNextPreload(state);$('time').textContent=`${formatTime(state.currentTime)} / ${formatTime(state.duration)}`;$('seek').value=state.currentTime/state.duration*1000;if(state.audio){$('muted').disabled=!state.audio.available;syncAudioMode(state.audio);}if(state.currentTime<state.duration)ended=false;if(!relativeSeek&&!state.playing&&state.duration>0&&state.currentTime>=state.duration&&!ended){ended=true;advancePlaylist(current);}},
+   onError(error){if(current===generation){pictureWait=0;completeMediaReady(false);playbackStatus('');$('play').disabled=true;$('seek').disabled=true;playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();problem(`Native decoder stopped: ${error.message}. Use Next to skip this clip.`);schedulePreviews();}}
   });
   if(current!==generation){player.close();return;}nativePlayer=player;seekDurations.set(file,player.duration);$('diagnostics-panel').hidden=false;$('play').disabled=false;$('seek').disabled=false;applyNativePreferences(player);$('muted').disabled=!player.audioState?.available;syncAudioMode(player.audioState);
   status('Experimental native MAX pipeline opened locally. Press Play. Dual HEVC frames are mapped as EAC; overlap blending is included; native audio is synchronized when supported. Your audio preferences are retained; headphone mode uses verified spatial metadata. Optical-flow seam correction is not implemented. Codec support does not guarantee real-time playback.'+(player.audioState?.available&&!supportsAudioMode(player.audioState,preferences.audioMode)?` Preferred ${preferences.audioMode} audio is unavailable in this clip; using ${player.audioState.mode}.${audioReason(player.audioState)} Your preference is kept for the next compatible clip.`:''));completeMediaReady(true);mediaOpening=false;await resumeWhenReady(current);return;
  }
  if(!info.browserFallback&&!info.videoTracks.length){completeMediaReady(false);playWhenReady=false;problem('No video track found in this container. Use Next to skip this clip.');return;}
  pendingFile=file;loadBrowserVideo(prepared?.blob||null);onBrowserPending?.();
- }catch(error){if(current===generation){completeMediaReady(false);playWhenReady=false;problem(`Cannot open this file: ${error.message}. Use Next to skip this clip.`);}}
+ }catch(error){if(current===generation){pictureWait=0;completeMediaReady(false);playWhenReady=false;problem(`Cannot open this file: ${error.message}. Use Next to skip this clip.`);}}
  finally{prepared?.close();if(current===generation){mediaOpening=false;schedulePreviews();if(latestPlayback)updateNextPreload();}}
 }
 $('download-diagnostics').addEventListener('click',()=>{
  if(!nativePlayer)return;
  try{
-  // Only the player's allowlisted technical snapshot is exported; never DOM text or the File.
-  const report={reportFormat:'max-playback-diagnostics-v1',privacy:'No media, filenames, paths or audio. Created locally; not uploaded.',playback:nativePlayer.getDiagnostics()};
+  // Only the player's allowlisted technical snapshot and two playlist numbers are exported; never DOM text or the File.
+  const report={reportFormat:'max-playback-diagnostics-v1',privacy:'No media, filenames, paths or audio. Created locally; not uploaded.',playback:nativePlayer.getDiagnostics(),playlist:playlistTiming};
   const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
   const link=document.createElement('a');link.href=url;link.download='max-playback-diagnostics.json';document.body.append(link);
   try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}

@@ -262,3 +262,13 @@ test('automatic playback still times out when the replacement device cannot resu
   }finally{clearTimeout(keep);}
  },{file:fixture({spatial:true,pcmRate:44100})});
 });
+
+test('diagnostics time each start-up step, with no names or paths',async()=>{
+ await harness(async({player,videos,tick,settle})=>{
+  const startup=()=>player.getDiagnostics().startup;
+  assert.ok(startup().metadataMilliseconds>=0);assert.ok(startup().decodersReadyMilliseconds>=0);assert.equal(startup().firstPictureMilliseconds,null);
+  videos.forEach(v=>v.emit());await settle();tick(0);const first=startup().firstPictureMilliseconds;assert.ok(first>=startup().metadataMilliseconds);
+  await player.play();await settle();tick(1);assert.ok(startup().audioStartMilliseconds>=0);assert.ok(startup().playStartMilliseconds>=startup().audioStartMilliseconds);
+  tick(2);assert.equal(startup().firstPictureMilliseconds,first);assert.ok(Object.entries(startup()).every(([name,value])=>name==="prepared"?value===false:Number.isFinite(value)));
+ });
+});

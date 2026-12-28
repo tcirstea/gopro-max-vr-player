@@ -46,7 +46,24 @@ export function descend(v, parent, path) {
   }
   return box;
 }
+// Opening a clip, the playlist and its preview all need the same tables. A File is a
+// fixed snapshot, so read them from storage once and keep the most recently used.
+const MOVIE_CACHE_BYTES = 16 * 1024 * 1024, MOVIE_CACHE_FILES = 128;
+const movies = new Map();
 export async function readMovie(file) {
+  let entry = movies.get(file);
+  if (!entry) {
+    entry = {bytes: 0, movie: loadMovie(file)};
+    entry.movie.then(({moov}) => {
+      entry.bytes = moov.byteLength;
+      let total = 0, count = 0;
+      for (const [key, other] of [...movies].reverse()) if ((total += other.bytes) > MOVIE_CACHE_BYTES || ++count > MOVIE_CACHE_FILES) movies.delete(key);
+    }, () => { if (movies.get(file) === entry) movies.delete(file); });
+  }
+  movies.delete(file); movies.set(file, entry);
+  return entry.movie;
+}
+async function loadMovie(file) {
   let offset = 0, count = 0, moov = null, brand = null;
   while (offset < file.size) {
     if (++count > MAX_BOXES) throw new Error('Too many top-level MP4 boxes.');

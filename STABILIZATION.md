@@ -25,6 +25,6 @@ Orientation validation can compare decoded EAC scene regions across candidate qu
 
 The optional `node scripts/verify-stabilization.mjs /private/path/to/clip.360` check reads a local recording and prints technical coverage/cache counters, not filenames or raw telemetry. It does not decode video.
 
-Diagnostics v7 identifies the shared-input strategy and measures telemetry preparation read latency without including raw metadata. `heldTailFrames` counts prepared frames that reused the final sample.
+Diagnostics v8 identifies the shared-input strategy and measures telemetry preparation read latency without including raw metadata. `heldTailFrames` counts prepared frames that reused the final sample.
 
 Synthetic tests cover cached packet-boundary playback, concurrent audio/video/telemetry cache contention, pending-read seek storms, GPMF bounds/scaling, noncommuting CORI/IORI composition, quaternion math, frame-ordinal timing, padded final packets, chapter-counter baselines, telemetry that ends before or after the video, lazy caching, repeated seeks, cancellation, missing metadata, and close during pending reads. Real nonidentity IORI, other capture modes/firmware, GPU shader execution, and headset stabilization still need target-device verification. The local Chromium smoke test could not launch in the execution environment; unit and CPU image checks do not substitute for real browser/headset playback.
