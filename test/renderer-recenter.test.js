@@ -43,3 +43,32 @@ test('Reset view clicked while the headset is hidden applies once it is worn aga
  // Only that request is kept: a later interruption leaves a new drag alone.
  const dragged=h.drag(roll(-.4),[0,.2,0]);h.visibility('hidden');h.visibility('visible');near(h.frame().view,dragged);
 });
+test('system recenter after Reset view brings the front back ahead of the viewer',async t=>{
+ const h=await harness(t);
+ h.setHead(yaw(Math.PI/2));h.renderer.reset();near(h.frame().view,identity);
+ h.systemRecenter();h.setHead(identity);near(h.frame().view,identity,'after system recenter');
+ // The heading was used up: another recenter, or a new session, does not turn it again.
+ h.systemRecenter();near(h.frame().view,identity,'second system recenter');
+ h.setHead(yaw(-1));h.renderer.reset();h.frame();await h.session.end();await h.renderer.enterVR();
+ h.setHead(identity);h.frame();h.systemRecenter();near(h.frame().view,identity,'new session');
+});
+test('system recenter moves the heading only, keeping the tilt chosen by Reset view or grip',async t=>{
+ const h=await harness(t),reclined=pitch(1.4);
+ // Lying back: the front was put on the ceiling and must stay there, not drop to the horizon.
+ h.setHead(compose(yaw(2),reclined));h.renderer.reset();near(h.frame().view,identity);
+ h.systemRecenter();h.setHead(reclined);near(h.frame().view,identity,'reclined');
+ h.renderer.reset();h.frame();h.setHead(identity);h.renderer.reset();h.frame();
+ // Without Reset view the space's own forward is already right, so a drag is untouched.
+ const leveled=h.drag(roll(.3),[.1,.05,0]);h.systemRecenter();near(h.frame().view,leveled,'grip drag');
+ // After both, the viewer facing the new forward sees what they saw facing the old one.
+ h.setHead(yaw(.8));h.renderer.reset();h.frame();const seen=h.drag(roll(-.2),[.2,0,0]);assert.ok(seen[0]<.95);
+ h.systemRecenter();h.setHead(identity);near(h.frame().view,seen,'drag after Reset view');
+});
+test('system recenter re-anchors a held grip and hides a panel left in the old space',async t=>{
+ const h=await harness(t);h.setGrip(identity);h.frame();h.button(1,true);h.frame();
+ h.setGrip(roll(.3),[.1,0,0]);const held=h.frame().view;
+ // The same physical hand has new coordinates in the turned space; that is not a drag.
+ h.systemRecenter();h.setGrip(compose(yaw(-1),roll(.3)),[-.4,.1,.2]);near(h.frame().view,held,'held grip');
+ h.button(1,false);h.button(5,true);h.frame();h.button(5,false);assert.ok(h.frame().draws>1,'panel is drawn');
+ h.systemRecenter();assert.equal(h.frame().draws,1,'panel is hidden');
+});

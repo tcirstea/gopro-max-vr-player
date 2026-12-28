@@ -32,6 +32,8 @@ export function createRenderer(canvas) {
   let stabilization=quaternionMatrix(IDENTITY_QUATERNION),orientationCallback=null,frameCallback=null,lastView=quaternionMatrix(IDENTITY_QUATERNION);
   let xrTransition=null;
   let xrCenter=quaternionMatrix(IDENTITY_QUATERNION),pendingRecenter=false;
+  // Which way the viewer faced, about gravity, when Reset view last put the front there.
+  let resetHeading=quaternionMatrix(IDENTITY_QUATERNION);
   let xrPanel=null,panelStateCallback=null;
   let stereoFlat=false,desktopEye=0,planarEyes=null;
   const planarTextures=[];let planarWidth=0,planarHeight=0;
@@ -52,6 +54,15 @@ export function createRenderer(canvas) {
   function resetZoom(){if(mode===2)flatView.reset();else fov=Math.PI/2;zoomDetents.reset();lastWheelTime=null;}
   const viewDrag=createXRViewDrag();let dragSource=null;
   const xrControls=createXRControls({togglePanel,showPanel:input=>togglePanel(input,true),zoom,zoomEnd:()=>zoomDetents.release(),seek:seconds=>canvas.dispatchEvent(new CustomEvent('xrseek',{detail:seconds})),togglePlayback:()=>canvas.dispatchEvent(new Event('xrtoggleplay')),resetZoom,dragView:(active,input)=>{dragSource=mode!==2&&active?input:null;viewDrag.setActive(mode!==2&&active);}});
+  // The headset's own recenter turns the reference space to a new forward, so the
+  // front chosen by Reset view must turn with it. That moves the heading only: keep
+  // any tilt from Reset view or grip drag, for example when watching lying down.
+  function systemRecenter(){
+    flatView.recenter();
+    xrCenter=multiplyMatrix3(xrCenter,resetHeading);resetHeading=quaternionMatrix(IDENTITY_QUATERNION);
+    // A held grip and an open panel still have positions from the old space.
+    viewDrag.rebase();xrPanel?.reset();
+  }
   function reportView(pose=null){if(mode===2){lastView=quaternionMatrix(IDENTITY_QUATERNION);orientationCallback?.(lastView.slice());return;}const view=pose?multiplyMatrix3(viewRotationMatrix(yaw,0),multiplyMatrix3(xrCenter,viewRotationMatrix(0,0,pose))):multiplyMatrix3(viewRotationMatrix(yaw,pitch),quaternionMatrix([Math.cos(roll/2),0,0,Math.sin(roll/2)]));lastView=multiplyMatrix3(stabilization,view);orientationCallback?.(lastView.slice());}
   function upload(s,i){gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,textures[i]);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,s);}
   function uploadSource(){if(source&&(dirty||(source.tagName==='VIDEO'&&!source.paused))&&(source.tagName!=='VIDEO'||source.readyState>=2)){try{upload(source,0);}catch(error){source=null;canvas.dispatchEvent(new CustomEvent('rendererror',{detail:error.message}));}}dirty=false;}
@@ -134,7 +145,7 @@ export function createRenderer(canvas) {
     xrControls.update(session,time);const pose=frame.getViewerPose(referenceSpace);
     if(!pose){viewDrag.rebase();xrPanel?.reset();clearMirror();return;}
     if(mode===2){flatView.update(pose.transform.matrix);pendingRecenter=false;}
-    if(pendingRecenter){xrCenter=inverseViewRotation(pose.transform.matrix);yaw=0;pitch=0;roll=0;fov=Math.PI/2;pendingRecenter=false;viewDrag.rebase();}
+    if(pendingRecenter){xrCenter=inverseViewRotation(pose.transform.matrix);resetHeading=headingRotation(pose.transform.matrix);yaw=0;pitch=0;roll=0;fov=Math.PI/2;pendingRecenter=false;viewDrag.rebase();}
     const dragSpace=dragSource?.gripSpace||dragSource?.targetRaySpace;
     const controllerPose=dragSpace?frame.getPose?.(dragSpace,referenceSpace):null;
     if(mode!==2)xrCenter=viewDrag.update(xrCenter,pose.transform.matrix,controllerPose?.transform.matrix);
@@ -275,10 +286,10 @@ export function createRenderer(canvas) {
           await gl.makeXRCompatible();
           if(ended)return;
           const ref=await next.requestReferenceSpace('local');
-          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)flatView.recenter();});
+          ref.addEventListener?.('reset',()=>{if(referenceSpace===ref)systemRecenter();});
           if(ended)return;
           next.updateRenderState({baseLayer:new XRWebGLLayer(next,gl)});
-          referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
+          referenceSpace=ref;session=next;flatView.recenter();xrCenter=quaternionMatrix(IDENTITY_QUATERNION);resetHeading=quaternionMatrix(IDENTITY_QUATERNION);pendingRecenter=false;xrControls.reset();viewDrag.reset();xrPanel?.reset();dragSource=null;
           if(desktopMirror)mirrorChanged();
           // No XR frame runs while hidden, so a Reset view from the computer stays
           // pending until the headset is worn again.
@@ -336,6 +347,9 @@ export function mirrorViewport(width,height,eye){
   const w=Math.max(1,Math.round(eye.width*scale)),h=Math.max(1,Math.round(eye.height*scale));
   return {x:Math.floor((width-w)/2),y:Math.floor((height-h)/2),width:w,height:h};
 }
+// The part of a column-major pose's rotation about the vertical axis. Unlike the yaw
+// of its forward vector, this stays defined when looking straight up or down.
+function headingRotation(pose){return viewRotationMatrix(Math.atan2(pose[8]-pose[2],pose[0]+pose[10]),0);}
 // Gauss-Jordan inversion; column-major WebXR matrices.
 export function invert4(input){const rows=Array.from({length:4},(_,r)=>Array.from({length:8},(_,c)=>c<4?input[c*4+r]:+(c-4===r)));for(let c=0;c<4;c++){let pivot=c;for(let r=c+1;r<4;r++)if(Math.abs(rows[r][c])>Math.abs(rows[pivot][c]))pivot=r;if(Math.abs(rows[pivot][c])<1e-12)throw new Error('Singular projection matrix');[rows[c],rows[pivot]]=[rows[pivot],rows[c]];const n=rows[c][c];rows[c]=rows[c].map(v=>v/n);for(let r=0;r<4;r++)if(r!==c){const k=rows[r][c];rows[r]=rows[r].map((v,i)=>v-k*rows[c][i]);}}return new Float32Array(Array.from({length:16},(_,i)=>rows[i%4][4+Math.floor(i/4)]));}
 export function demoPanorama(){
