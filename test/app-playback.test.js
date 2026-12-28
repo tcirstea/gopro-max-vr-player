@@ -149,3 +149,35 @@ test('a new selection opens paused with its controls visible, even after a playl
  await h.context.setPlaylist([]);assert.equal(hidden(h),true,'a canceled file picker changes nothing');
  await h.context.setPlaylist(natives.slice(1));assert.equal(h.text('play'),'Play');assert.equal(hidden(h),false);
 });
+
+/** Hold native play() the way a pending audio-context unlock does; release() lets it start. */
+function slowStart(player){let release;const unlocked=new Promise(resolve=>release=resolve);const play=player.play.bind(player);let canceled=false;
+ player.play=()=>unlocked.then(()=>canceled||player.closed?undefined:play());const pause=player.pause.bind(player);player.pause=()=>{canceled=true;pause();};player.release=release;}
+test('switching clips while native playback is still starting keeps playing',async()=>{
+ const h=setup({native:slowStart});await h.context.setPlaylist(natives);
+ h.context.togglePlayback();const next=h.context.selectClip(1);await settle();assert.equal(h.players[1].playing,false);
+ h.context.selectClip(2);await settle();h.players[1].release();h.players[2].release();await next;await settle();
+ assert.equal(h.players[1].playing,false);assert.equal(h.players[2].playing,true);assert.equal(h.text('play'),'Pause');
+});
+test('seeking while native playback is still starting keeps the pending play, within a clip and across clips',async()=>{
+ const h=setup({native:slowStart});await h.context.setPlaylist(natives);
+ h.context.togglePlayback();h.context.seekRelative(5);h.el('seek').value=250;h.el('seek').emit('input');assert.deepEqual(h.players[0].seeks,[5,5]);
+ h.players[0].release();await settle();assert.equal(h.players[0].playing,true);
+ h.players[0].currentTime=18;h.context.seekRelative(5);await settle();assert.equal(h.players[1].playing,false);
+ h.context.seekRelative(20);await settle();h.players[1].release();h.players[2].release();await settle();
+ assert.equal(h.text('playlist-position'),'3 / 3');assert.equal(h.players[2].options.initialTime,3);assert.equal(h.players[2].playing,true);
+});
+test('a play request that Pause interrupts is not reported as blocked and does not carry over',async()=>{
+ const h=setup();await h.context.setPlaylist(clips);h.video.opened();const status=h.text('status');
+ let reject;h.video.playResult=()=>new Promise((_,no)=>reject=no);
+ const playing=h.context.togglePlayback();await h.context.togglePlayback();
+ h.context.selectClip(1);await settle();h.context.selectClip(0);await settle();h.video.opened();await settle();assert.equal(h.video.paused,true,'paused intent wins while the rejection is pending');
+ reject(Object.assign(Error('interrupted by a call to pause()'),{name:'AbortError'}));await playing;assert.equal(h.text('status'),status);
+ const again=h.context.togglePlayback();await h.context.togglePlayback();reject(Object.assign(Error('interrupted by a call to pause()'),{name:'AbortError'}));await again;assert.equal(h.text('status'),status);
+ h.video.playResult=()=>Promise.reject(Object.assign(Error('needs a gesture'),{name:'NotAllowedError'}));
+ await h.context.togglePlayback();assert.match(h.text('status'),/^Playback blocked: needs a gesture/);
+});
+test('canceling a pending cross-clip seek by sorting no longer leaves the page saying it is seeking',async()=>{
+ const h=setup({readDuration:()=>new Promise(()=>{})});await h.context.setPlaylist(natives);h.players[0].currentTime=18;
+ h.context.seekRelative(5);assert.match(h.text('status'),/^Seeking across/);h.context.sortPlaylist('size',true);await settle();assert.match(h.text('status'),/canceled/);
+});

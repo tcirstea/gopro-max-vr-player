@@ -50,7 +50,7 @@ function canSeekRelative(){return !!relativeSeek||!$('seek').disabled;}
 function cancelRelativeSeek(restore=false){
  const job=relativeSeek;if(!job)return;
  relativeSeek=null;job.abort.abort();completeMediaReady(false);playbackStatus('');if($('seek').disabled)$('play').disabled=true;
- if(restore){playWhenReady=job.playing;const current=generation;Promise.resolve().then(()=>{if(current===generation&&!relativeSeek&&!mediaOpening&&!$('play').disabled)resumeWhenReady(current);});}
+ if(restore){status('Seeking across the playlist was canceled.');playWhenReady=job.playing;const current=generation;Promise.resolve().then(()=>{if(current===generation&&!relativeSeek&&!mediaOpening&&!$('play').disabled)resumeWhenReady(current);});}
 }
 function applySeek(target){
  transportRevision++;cancelPreloadForSeek(target);
@@ -71,6 +71,8 @@ function playlistState(){return {items:playlist,selectedId:playlist[playlistInde
 const playlistBrowser=createPlaylistBrowser({getState:playlistState,onSelect:selectPlaylistItem,onSort:sortPlaylist,onDirection:()=>sortPlaylist(playlistSort,!playlistDescending)});
 function stopPreview(){previewAbort?.abort();}
 function isPlaying(){return !!(nativePlayer?.playing||(!video.paused&&objectURL));}
+// What the next clip should inherit. A native play() first waits for its audio context, so `playing` alone misses it.
+function playIntent(){return relativeSeek?relativeSeek.playing:isPlaying()||playWhenReady||(!!nativePlayer&&pendingPlayback>0);}
 function schedulePreviews(){
  if(relativeSeek||previewRunning||mediaOpening||pendingPlayback>0||isPlaying()||!playlist.length)return;
  const epoch=playlistEpoch;
@@ -121,7 +123,7 @@ function setPlaylist(files){
  playlist=sortPlaylistEntries(playlist,playlistSort,playlistDescending);
  const opened=selectClip(0,false);enrichPlaylist(playlistEpoch);return opened;
 }
-function selectClip(index,autoplay=relativeSeek?.playing||nativePlayer?.playing||(!video.paused&&!!objectURL)||playWhenReady,automatic=false,seekOptions=null){
+function selectClip(index,autoplay=playIntent(),automatic=false,seekOptions=null){
  if(!Number.isInteger(index)||index<0||index>=playlist.length)return;
  if(!seekOptions)cancelRelativeSeek();transportRevision++;
  const item=playlist[index],prepared=automatic?nextClipPreload.take(item.id,item.file):null;
@@ -135,11 +137,13 @@ function advancePlaylist(current){
  const revision=transportRevision;
  Promise.resolve().then(()=>{if(!relativeSeek&&revision===transportRevision&&current===generation&&playlistIndex>=0&&playlistIndex<playlist.length-1)selectClip(playlistIndex+1,true,true);});
 }
+// pause() rejects a play() that is still pending with AbortError. That is the user's own request, not a refusal.
+function playbackBlocked(error,current,hint=''){if(current===generation&&error.name!=='AbortError')problem(`Playback blocked: ${error.message}${hint}`);}
 async function resumeWhenReady(current){
  if(!playWhenReady||current!==generation)return;
  playWhenReady=false;pendingPlayback++;
  try{stopPreview();if(nativePlayer)await nativePlayer.play();else await video.play();}
- catch(error){if(current===generation)problem(`Playback blocked: ${error.message}. Press Play to continue.`);}
+ catch(error){playbackBlocked(error,current,'. Press Play to continue.');}
  finally{if(current===generation){pendingPlayback--;schedulePreviews();}}
 }
 $('previous').addEventListener('click',()=>selectClip(playlistIndex-1));
@@ -273,7 +277,7 @@ video.addEventListener('durationchange',()=>{
  const learned=$('seek').disabled&&Number.isFinite(video.duration);syncBrowserDuration();if(learned)browserStatus();
 });
 video.addEventListener('error',()=>{if(objectURL&&video.error){completeMediaReady(false);playWhenReady=false;latestPlayback=null;nextClipPreload.cancel();$('play').disabled=true;$('seek').disabled=true;problem('This browser could not decode this video. Container and codec support depend on your browser, OS, and hardware (including HEVC). Use Next to skip this clip. No transcoding or upload was attempted.');}});
-async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){if(current===generation)problem(`Playback blocked: ${error.message}`);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
+async function togglePlayback(){if(relativeSeek){relativeSeek.playing=!relativeSeek.playing;$('play').textContent=relativeSeek.playing?'Pause':'Play';return;}if($('play').disabled)return;const current=generation;pendingPlayback++;stopPreview();try{if(nativePlayer){if(nativePlayer.playing)nativePlayer.pause();else await nativePlayer.play();}else if(video.paused)await video.play();else video.pause();}catch(error){playbackBlocked(error,current);}finally{if(current===generation){pendingPlayback--;schedulePreviews();}}}
 $('play').addEventListener('click',togglePlayback);
 $('canvas').addEventListener('xrtoggleplay',togglePlayback);
 $('canvas').addEventListener('xrseek',event=>seekRelative(event.detail));
@@ -291,7 +295,7 @@ function seekRelative(seconds){
   if(playlistIndex<0||(target>=0&&(target<duration||playlistIndex===playlist.length-1))||(target<0&&playlistIndex===0)){
    applySeek(Math.max(0,Math.min(duration,target)));return;
   }
-  const job={items:playlist.slice(),index:playlistIndex,time,delta:seconds,revision:0,playing:isPlaying()||playWhenReady||pendingPlayback>0,abort:new AbortController()};
+  const job={items:playlist.slice(),index:playlistIndex,time,delta:seconds,revision:0,playing:playIntent(),abort:new AbortController()};
   seekDurations.set(job.items[job.index].file,duration);relativeSeek=job;transportRevision++;playWhenReady=false;
   cancelPreloadForSeek();stopPreview();if(nativePlayer)nativePlayer.pause();else video.pause();
   $('play').textContent=job.playing?'Pause':'Play';status('Seeking across the playlist… Reading local clip durations.');
