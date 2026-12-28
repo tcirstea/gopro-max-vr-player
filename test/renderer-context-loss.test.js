@@ -6,7 +6,7 @@ import {yuvLayout} from '../src/spatial/yuv-color.mjs';
 // Synthetic WebGL. The page calls preventDefault, so a browser restores the context
 // and isContextLost() returns to false, but the renderer's program and textures are gone.
 const RELOAD=/^Graphics context lost\. Reload this page/;
-function harness(t){
+function harness(t,requestReferenceSpace=async()=>new EventTarget()){
  const keys=['requestAnimationFrame','document','navigator','XRWebGLLayer'],saved=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
  t.after(()=>{for(const k of keys){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}});
  let lost=false,windowFrame,xrFrame,draws=0,ticks=0;const messages=[],sessions=[];
@@ -14,7 +14,7 @@ function harness(t){
  const canvas=Object.assign(new EventTarget(),{clientWidth:400,clientHeight:300,getContext:()=>gl});
  for(const name of ['rendererror','xrerror'])canvas.addEventListener(name,e=>messages.push([name,e.detail]));
  const button=Object.assign(new EventTarget(),{disabled:false,textContent:'Enter VR'});
- const xr={isSessionSupported:async()=>true,async requestSession(){const s=Object.assign(new EventTarget(),{ends:0,renderState:{},async requestReferenceSpace(){return new EventTarget();},updateRenderState(state){Object.assign(this.renderState,state);},requestAnimationFrame:f=>xrFrame=f,async end(){this.ends++;this.dispatchEvent(new Event('end'));}});sessions.push(s);return s;}};
+ const xr={isSessionSupported:async()=>true,async requestSession(){const s=Object.assign(new EventTarget(),{ends:0,renderState:{},requestReferenceSpace,updateRenderState(state){Object.assign(this.renderState,state);},requestAnimationFrame:f=>xrFrame=f,async end(){this.ends++;this.dispatchEvent(new Event('end'));}});sessions.push(s);return s;}};
  for(const [k,value] of Object.entries({requestAnimationFrame:f=>windowFrame=f,document:{getElementById:id=>id==='vr'?button:null},navigator:{xr},XRWebGLLayer:class{getViewport(){return {x:0,y:0,width:1,height:1};}}}))Object.defineProperty(globalThis,k,{value,configurable:true,writable:true});
  const renderer=createRenderer(canvas);renderer.onBeforeRender(()=>ticks++);
  const matrix=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],pose={transform:{matrix},views:[{projectionMatrix:matrix,transform:{matrix}}]};
@@ -52,6 +52,30 @@ test('an immersive session stops drawing after the loss and is ended for the wea
 test('Enter VR after the loss asks for a reload instead of starting a session',async t=>{
  const h=harness(t);h.lose();h.restore();h.messages.length=0;h.button.dispatchEvent(new Event('click'));await settle();
  assert.equal(h.sessions.length,0);assert.deepEqual(h.messages.map(([name])=>name),['rendererror']);assert.match(h.messages[0][1],RELOAD);
+});
+test('a loss while waiting for the reference space ends the pending session before layer setup',async t=>{
+ let resolveSpace;
+ const h=harness(t,()=>new Promise(resolve=>{resolveSpace=resolve;}));
+ const entering=h.renderer.enterVR();await settle();
+ h.lose();h.restore();resolveSpace(new EventTarget());
+ await assert.rejects(entering,{message:RELOAD});
+ assert.equal(h.sessions[0].ends,1);
+ assert.equal(h.sessions[0].renderState.baseLayer,undefined);
+ assert.equal(h.button.textContent,'Enter VR');assert.equal(h.button.disabled,true);
+ assert.match(h.button.title,RELOAD);
+});
+test('Exit VR can retry if the automatic exit after context loss fails',async t=>{
+ const h=harness(t);await h.renderer.enterVR();
+ const session=h.sessions[0],end=session.end;
+ let attempts=0;
+ session.end=async()=>{if(++attempts===1)throw Error('Exit failed');return end.call(session);};
+ h.lose();h.restore();await settle();
+ assert.equal(attempts,1);assert.equal(h.button.disabled,false);
+ assert.equal(h.button.textContent,'Exit VR');assert.equal(h.button.title,'Exit immersive headset view');
+ h.button.dispatchEvent(new Event('click'));await settle();
+ assert.equal(attempts,2);assert.equal(session.ends,1);
+ assert.equal(h.button.textContent,'Enter VR');assert.equal(h.button.disabled,true);
+ assert.match(h.button.title,RELOAD);
 });
 test('moving to the headset GPU can lose the context: the new session ends with the reload message',async t=>{
  for(const outcome of ['restored','rejected']){
