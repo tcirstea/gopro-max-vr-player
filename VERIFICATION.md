@@ -335,3 +335,30 @@ All verification media and interfaces are synthetic or mocked. No private clips,
 - `git diff --check`: passed. All relative links in the new/rewritten documentation resolve to repository files. History links use commit IDs verified in the local Git history.
 - Checked README UI labels against index.html, native dimensions against src/native-demux.js, and setup/test commands against package.json.
 - Documentation-only changes. No new browser, HEVC, GPU or physical-headset validation was performed. Earlier verification entries remain historical records, including references to superseded projection behavior.
+
+## Full review: spatial audio, playback, VR and playlist fixes (2026-12-27)
+
+Code review of the whole player, prompted by spatial headphones not working for the user. No specific symptom was given, so the audio causes below are what measurement found, not a confirmed match for what the user heard.
+
+**Method.** Desktop Chrome 159 on Linux, headless, software WebGL, real Web Audio and real AAC decoding. All clips and signals were synthetic. This Chrome has no HEVC decoder, so MAX video decoding was mocked; WebXR was simulated. No camera footage, listening test, physical headset, other browser or phone was used.
+
+| Whole app, before and after | Before | After |
+|---|---|---|
+| Spatial loudness against stereo, pink noise in front, `ffmpeg ebur128` | -16.7 LU | -0.6 LU |
+| Same, left and right / behind | -15.8 / -17.8 LU | +1.0 / -2.6 LU |
+| Clicks per second in a 500 Hz tone, stereo / spatial | 21.5 / 20.8 | 0 / 0 |
+| Time difference between the ears below 700 Hz, source at 90 degrees | 477 us | 638 us (one HRTF source: 797 us) |
+| Spatial track read fails during playback | silent, no reason | continues in stereo, reason shown |
+| Changing audio type in the same moment as Play | stays stopped | plays |
+| Left/Right across a clip boundary into an MP4/WebM | 0 of 16 complete | 16 of 16 |
+| Gallery clicks lost while previews generate | 14 of 14 | 0 of 14 |
+
+- The louder ear matched the side where the sound source was drawn in all 44 visible combinations of drag, roll and stabilization, before and after.
+- Both audio modes reach the end of the clip. A clip whose last pictures have no partner, or that loses an audio packet, now ends instead of buffering forever.
+- Randomized seek, pause, audio-type and lost-picture runs with mocked decoders ended without leaked frames or wrong orientations.
+- Opening an ordinary video paused shows its first frame. This was checked only in this Chrome; the automated test checks just the `preload` attribute.
+- `npm test`: **492/492 passed**, Node v22.24.0. `node --check` on changed modules and `git diff --check` passed.
+
+**Still to check on real devices:** spatial headphones with an original `.360` clip (level against stereo, left/right, turning the head, hiss from the raised treble); whether the camera records its spatial track more quietly than stereo; the one-second limit for telemetry that ends early; Reset view with the headset off and the headset's own recenter through Quest Link.
+
+**Known and left alone:** video is not delayed to match headphone latency, which Bluetooth makes noticeable; audio follows the image correction (IORI) as well as camera motion; panorama zoom may not fuse on headsets with angled displays; a seek discards a chunk that is still loading.
