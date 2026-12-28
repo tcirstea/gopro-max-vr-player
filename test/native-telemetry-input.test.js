@@ -7,19 +7,19 @@ const box=(type,...parts)=>{const p=Buffer.concat(parts),h=Buffer.alloc(8);h.wri
 const words=(...v)=>{const b=Buffer.alloc(v.length*4);v.forEach((x,i)=>b.writeUInt32BE(x,i*4));return b;};
 const klv=(key,type,size,count,raw)=>{const h=Buffer.alloc(8),data=Buffer.alloc(Math.ceil(raw.length/4)*4);h.write(key);h[4]=type.charCodeAt(0);h[5]=size;h.writeUInt16BE(count,6);raw.copy(data);return Buffer.concat([h,data]);};
 const nested=(key,...items)=>{const raw=Buffer.concat(items);return klv(key,'\0',1,raw.length,raw);};
-function packet(index){
- const raw=Buffer.alloc(25*8);for(let i=0;i<25;i++)raw.writeInt16BE(32767,i*8);
- const stream=key=>nested('STRM',klv('TSMP','L',4,1,words((index+1)*25)),klv('SCAL','s',2,1,Buffer.from([127,255])),klv(key,'s',8,25,raw));
+function packet(index,count=25){
+ const raw=Buffer.alloc(count*8);for(let i=0;i<count;i++)raw.writeInt16BE(32767,i*8);
+ const stream=key=>nested('STRM',klv('TSMP','L',4,1,words(index*25+count)),klv('SCAL','s',2,1,Buffer.from([127,255])),klv(key,'s',8,count,raw));
  return nested('DEVC',stream('CORI'),stream('IORI'));
 }
 // Synthetic sparse media, never camera footage. Exact per-packet reads after
 // the first intentionally stall; the shared compressed chunk is already ready.
-function fixture({large=true,delayChunks=false,withAudio=false}={}){
+function fixture({large=true,delayChunks=false,withAudio=false,lastPacket=25}={}){
  const count=100,hvcc=Buffer.alloc(23);hvcc[0]=1;hvcc[1]=1;hvcc[2]=0x60;hvcc[12]=153;
  const mdia=(description,sizes,timing,offsets,handler='meta')=>{const h=Buffer.alloc(12);h.write(handler,8);return box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,1000,4000)),box('minf',box('stbl',box('stsd',words(0,1),description),box('stsz',sizes),box('stts',timing),box('stss',words(0,1,1)),box('stsc',words(0,1,1,handler==='meta'?1:count,1)),box('stco',words(0,offsets.length,...offsets))))));};
  const entry=Buffer.alloc(78);entry.writeUInt16BE(4096,24);entry.writeUInt16BE(1344,26);
  const video=mdia(box('hvc1',entry,box('hvcC',hvcc)),words(0,1,count),words(0,1,count,40),[8],'vide');
- const packets=Array.from({length:4},(_,i)=>({offset:1024*1024+i*4096,data:packet(i)}));
+ const packets=Array.from({length:4},(_,i)=>({offset:1024*1024+i*4096,data:packet(i,i===3?lastPacket:25)}));
  const telemetry=mdia(box('gpmd',Buffer.alloc(8)),words(0,0,4,...packets.map(p=>p.data.length)),words(0,1,4,1000),packets.map(p=>p.offset));
  const sound=Buffer.alloc(28);sound.writeUInt16BE(2,16);sound.writeUInt32BE(48000*65536,24);
  const asc=Buffer.from([5,2,0x11,0x90]),dc=Buffer.concat([Buffer.from([0x40,0x15]),Buffer.alloc(11),asc]),es=Buffer.concat([Buffer.from([0,1,0,4,dc.length]),dc]);
@@ -34,14 +34,14 @@ function fixture({large=true,delayChunks=false,withAudio=false}={}){
   return Promise.resolve(produce());
  }};}};
 }
-for(const large of [false,true])test(`native telemetry uses ${large?'large shared chunks':'the prepared small-file buffer'} across packet boundaries`,async()=>{
+for(const [large,lastPacket] of [[false,25],[true,25],[false,24],[true,28]])test(`native telemetry uses ${large?'large shared chunks':'the prepared small-file buffer'} across packet boundaries, ${lastPacket} samples in the last`,async()=>{
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','requestAnimationFrame','cancelAnimationFrame'];
  const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]])),frames=[],presented=[];
  class Decoder{static async isConfigSupported(){return {supported:true};}constructor(options){this.options=options;this.state='configured';}configure(){}decode(chunk){queueMicrotask(()=>{if(this.state==='closed')return;const frame={timestamp:chunk.timestamp,duration:chunk.duration,closed:false,close(){this.closed=true;}};frames.push(frame);this.options.output(frame);});}async flush(){}close(){this.state='closed';}}
  Object.assign(globalThis,{isSecureContext:true,VideoDecoder:Decoder,EncodedVideoChunk:class{constructor(c){Object.assign(this,c);}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
  let player;const settle=()=>new Promise(resolve=>setImmediate(resolve));
  try{
-  const file=fixture({large});player=await createNativePlayer(file,{autoTick:false,onFrames(a,b,options){assert.equal(a.timestamp,b.timestamp);assert.deepEqual(options.stabilization,[1,0,0,0]);presented.push(a.timestamp);}});
+  const file=fixture({large,lastPacket});player=await createNativePlayer(file,{autoTick:false,onFrames(a,b,options){assert.equal(a.timestamp,b.timestamp);assert.deepEqual(options.stabilization,[1,0,0,0]);presented.push(a.timestamp);}});
   await settle();player.advance(0);player.play();
   for(let now=0;now<=4200;now+=40){await settle();player.advance(now);}
   assert.equal(presented.at(-1),3960000,'packet-boundary telemetry I/O must not starve video');
@@ -49,6 +49,9 @@ for(const large of [false,true])test(`native telemetry uses ${large?'large share
   assert.deepEqual(file.exactReads,[],'telemetry must not bypass the already-ready shared input');
   assert.equal(player.getDiagnostics().input[0].readOperations,1);
   assert.equal(player.getDiagnostics().stabilization.packetsRead,4);
+  // The harness asserts a correction for every pair, so replay covers it too.
+  player.play();for(let now=5000;now<=6000;now+=40){await settle();player.advance(now);}
+  assert.ok(presented.length>110);assert.equal(player.getDiagnostics().stabilization.enabled,true);
  }finally{player?.close();assert.ok(frames.every(frame=>frame.closed));Object.assign(globalThis,saved);}
 });
 

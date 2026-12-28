@@ -41,8 +41,8 @@ export function telemetrySamples(v,fileSize){
 }
 function indexAt(samples,timestamp){let lo=0,hi=samples.length;while(lo<hi){const mid=(lo+hi)>>1;if(samples[mid].timestamp<=timestamp)lo=mid+1;else hi=mid;}return Math.max(0,lo-1);}
 export async function createMaxStabilization(file,videoSamples,readSample=async sample=>new Uint8Array(await file.slice(sample.offset,sample.offset+sample.size).arrayBuffer()),metadata){
- let closed=false,enabled=true,status='ready',reason=null,packets=null,base=null,reference=null,initial=null,generation=0;
- const cache=new Map(),pending=new Map(),stats={packetsRead:0,bytesRead:0,readMilliseconds:0,maxReadMilliseconds:0,preparedFrames:0,nonIdentityImageSamples:0};
+ let closed=false,enabled=true,status='ready',reason=null,packets=null,base=null,reference=null,initial=null,tail=0,generation=0;
+ const cache=new Map(),pending=new Map(),stats={packetsRead:0,bytesRead:0,readMilliseconds:0,maxReadMilliseconds:0,preparedFrames:0,heldTailFrames:0,nonIdentityImageSamples:0};
  const disable=error=>{enabled=false;status='unavailable';reason=error.message;cache.clear();};
  const check=g=>{if(closed||g!==generation)throw new DOMException('Stabilization preparation was canceled.','AbortError');};
  try{if(metadata?.error)throw metadata.error;packets=metadata?metadata.samples:telemetrySamples((await readMovie(file)).moov,file.size);if(!packets){status='absent';enabled=false;}if(!videoSamples?.length)throw new Error('No video frame timeline.');}catch(error){disable(error);}
@@ -68,7 +68,11 @@ export async function createMaxStabilization(file,videoSamples,readSample=async 
   const g=generation;
   try{
    if(!reference){
-    if(!initial){const job=packet(0,g).then(first=>{check(g);base=first.start;reference=conjugateQuaternion(first.quaternions[0]);});initial=job;job.catch(()=>{if(initial===job)initial=null;});}
+    if(!initial){const job=packet(0,g).then(first=>{check(g);base=first.start;
+     // Video and telemetry need not stop on the same frame. One packet, about
+     // a second at any frame rate, is the most a missing final write explains.
+     // Beyond that, or a quarter of a short clip, counters are not frame-aligned.
+     tail=Math.max(2,Math.min(first.count,videoSamples.length>>2));reference=conjugateQuaternion(first.quaternions[0]);});initial=job;job.catch(()=>{if(initial===job)initial=null;});}
     await initial;
    }
    check(g);if(!enabled)return null;
@@ -77,9 +81,11 @@ export async function createMaxStabilization(file,videoSamples,readSample=async 
    // encoded-frame ordinal. Never stretch the last packet or add STMP latency.
    for(let n=0;n<8;n++){
     const current=await packet(guess,g);check(g);const start=current.start-base,end=start+current.count;
-    if(start<0||end>videoSamples.length+2)throw new Error('Unsupported GPMF frame counters.');
+    if(start<0||end>videoSamples.length+tail)throw new Error('Unsupported GPMF frame counters.');
     if(frame>=start&&frame<end){found=current.quaternions[frame-start];break;}
-    guess+=frame<start?-1:1;if(guess<0||guess>=packets.length)break;
+    // Past the last sample, keep its correction: dropping it would snap the view.
+    if(frame>=end&&guess===packets.length-1){if(frame-end<tail){found=current.quaternions.at(-1);stats.heldTailFrames++;}break;}
+    guess+=frame<start?-1:1;if(guess<0)break;
    }
    if(!found)throw new Error('GPMF orientation does not cover this video frame.');
    check(g);if(!enabled)return null;stats.preparedFrames++;
