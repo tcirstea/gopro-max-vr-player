@@ -60,3 +60,19 @@ test('malformed sample sizes, offsets, chunk counts and decode/composition timin
  rejected({timing:[[2,1024]]},/timing/);rejected({timing:[[3,0]]},/timing/);rejected({chunkRules:[[2,3,1]]},/chunk map/);rejected({chunkRules:[[1,4,1]]},/exceed/);rejected({chunkRules:[[1,2,1]]},/Incomplete/);rejected({chunkRules:[[1,3,2]]},/chunk map/);
  rejected({ctts:[[3,1]]},/composition/);rejected({ctts:[[2,0]]},/composition/);assert.equal(valid({ctts:[[3,0]]}).samples.length,3);
 });
+test('empty mdhd, empty elst, and truncated v1 sound entries fail with descriptive errors',()=>{
+ const h=Buffer.alloc(12);h.write('soun',8);
+ const mkEntry=(ver,len)=>{const b=Buffer.alloc(len);b.writeUInt16BE(ver,8);b.writeUInt16BE(2,16);b.writeUInt32BE(48000*65536,24);return b;};
+ const asc=Buffer.from([0x11,0x90]);
+ const esds=box('esds',words(0),descriptor(3,Buffer.concat([Buffer.from([0,0,0]),descriptor(4,Buffer.concat([Buffer.from([0x40]),Buffer.alloc(12),descriptor(5,asc,true)]),true)]),true));
+ const stbl=stsd=>box('stbl',stsd,box('stsz',words(0,5,1)),box('stts',words(0,1,1,1024)),box('stsc',words(0,1,1,1,1)),box('stco',words(0,1,32)));
+ const run=trak=>{const d=Buffer.concat([box('mvhd',words(0,0,0,1000,10000)),trak]);return demuxAudioTracks(new DataView(d.buffer,d.byteOffset,d.length),1e8);};
+ const okStsd=box('stsd',words(0,1),box('mp4a',mkEntry(0,28),esds));
+ const r1=run(box('trak',box('mdia',box('hdlr',h),box('mdhd'),box('minf',stbl(okStsd)))));
+ assert.equal(r1.tracks.length,0);assert.match(r1.issues[0],/Truncated audio header/);
+ const r2=run(box('trak',box('edts',box('elst')),box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,48000,1024)),box('minf',stbl(okStsd)))));
+ assert.equal(r2.tracks.length,0);assert.match(r2.issues[0],/Truncated audio edit list/);
+ const truncV1=box('stsd',words(0,1),box('mp4a',mkEntry(1,36)));
+ const r3=run(box('trak',box('mdia',box('hdlr',h),box('mdhd',words(0,0,0,48000,1024)),box('minf',stbl(truncV1)))));
+ assert.equal(r3.tracks.length,0);assert.match(r3.issues[0],/Truncated sound entry/);
+});

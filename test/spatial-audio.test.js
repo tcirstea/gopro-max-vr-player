@@ -69,3 +69,30 @@ test('legacy orientation APIs are supported and partial construction failures di
  const c=fakeContext({legacy:true}),audio=createSpatialAudio(c);assert.deepEqual(c.listener.orientation,[0,0,-1,0,1,0]);assert.deepEqual(c.listener.position,[0,0,0]);audio.close();
  const failed=fakeContext({failAt:8});assert.throws(()=>createSpatialAudio(failed),/allocation failed/);assert.ok(failed.nodes.every(n=>n.disconnects===1));
 });
+test('listener orientation skips redundant writes, cancels prior events at frozen time, and does not poison cache on error',()=>{
+ const c=fakeContext(),cancels=[];
+ for(const k of ['forwardX','forwardY','forwardZ','upX','upY','upZ']){
+  const p=c.listener[k];
+  p.cancelScheduledValues=t=>{cancels.push([k,t]);p.events=p.events.filter(([,at])=>at<t);};
+ }
+ const audio=createSpatialAudio(c);
+ assert.equal(c.listener.forwardZ.events.length,1);assert.equal(cancels.length,6);
+ // Identical or within-1e-6 poses skip AudioParam writes.
+ audio.setListenerOrientation({forward:[0,0,-1],up:[0,1,0]});
+ audio.setListenerOrientation({forward:[5e-7,0,-1],up:[0,1,-5e-7]});
+ assert.equal(c.listener.forwardZ.events.length,1);assert.equal(cancels.length,6);
+ // Changing pose at the same frozen currentTime cancels prior events instead of accumulating.
+ const f=[-1,0,0],u=[0,1,0];
+ audio.setListenerOrientation({forward:f,up:u});
+ f[0]=1; // mutating caller array must not corrupt cache
+ audio.setListenerOrientation({forward:[-1,0,0],up:[0,1,0]});
+ assert.equal(c.listener.forwardX.events.length,1);assert.equal(c.listener.forwardX.value,-1);assert.equal(cancels.length,12);
+ // A throwing write must not update the cache, so retrying writes once it succeeds.
+ const orig=c.listener.upZ.setValueAtTime;let fail=true;
+ c.listener.upZ.setValueAtTime=(v,t)=>{if(fail)throw Error('write failed');return orig.call(c.listener.upZ,v,t);};
+ assert.throws(()=>audio.setListenerOrientation({forward:[0,1,0],up:[0,0,1]}),/write failed/);
+ fail=false;
+ audio.setListenerOrientation({forward:[0,1,0],up:[0,0,1]});
+ assert.equal(c.listener.upZ.value,1);
+ audio.close();
+});

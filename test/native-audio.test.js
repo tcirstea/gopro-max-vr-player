@@ -256,3 +256,96 @@ test('several undecodable AAC tracks report the browser limitation once',async()
  assert.equal(a.available,false);assert.equal(a.state.reason,'This browser cannot decode AAC audio.');
  assert.deepEqual(a.getDiagnostics().issues,['This browser cannot decode AAC audio.']);
 },{supported:false}));
+test('AudioContext creation falls back when options or sampleRate are rejected',async()=>harness(async({create})=>{
+ const Base=globalThis.AudioContext,calls=[];
+ globalThis.AudioContext=class extends Base{constructor(opts){calls.push(opts);if(opts&&'sampleRate' in opts)throw new RangeError('bad rate');if(opts)throw new TypeError('no opts');super();}};
+ const a=await create();await a.unlock();assert.equal(a.ready,true);
+ assert.deepEqual(calls,[{latencyHint:'interactive',sampleRate:48000},{latencyHint:'interactive'},undefined]);
+}));
+test('mode switch recreates AudioContext on sample-rate mismatch and tracks statechange listeners',async()=>harness(async({create,contexts})=>{
+ const Base=globalThis.AudioContext;
+ globalThis.AudioContext=class extends Base{
+  constructor(opts){super();this.sampleRate=opts?.sampleRate;this.listeners=new Map();}
+  addEventListener(type,fn){this.listeners.set(type,new Set([...(this.listeners.get(type)||[]),fn]));}
+  removeEventListener(type,fn){this.listeners.get(type)?.delete(fn);}
+  emit(type){for(const fn of this.listeners.get(type)||[])fn();}
+ };
+ const t44={...track({kind:'aac'}),sampleRate:44100,config:{codec:'mp4a.40.2',sampleRate:44100,numberOfChannels:2}};
+ const t48=track({inputIndex:3});
+ let changes=0;
+ const a=await create(movie([t44,t48]),{onChange:()=>changes++});
+ await a.unlock();await settle();
+ const first=contexts[0];assert.equal(first.sampleRate,44100);assert.equal(first.listeners.get('statechange')?.size,1);
+ const beforeEmit=changes;first.state='interrupted';first.emit('statechange');assert.equal(changes,beforeEmit+1);assert.equal(a.state.contextState,'interrupted');
+ assert.equal(a.select('ambisonic',.2,true),true);await settle();
+ assert.equal(contexts.length,2);assert.equal(first.state,'closed');assert.equal(first.listeners.get('statechange')?.size,0);
+ assert.equal(first.nodes[0].disconnects,1);assert.equal(contexts[1].sampleRate,48000);assert.equal(contexts[1].listeners.get('statechange')?.size,1);
+ const afterSwitch=changes;first.emit('statechange');assert.equal(changes,afterSwitch);
+ a.close();assert.equal(contexts[1].listeners.get('statechange')?.size,0);
+ const afterClose=changes;contexts[1].emit('statechange');assert.equal(changes,afterClose);
+}));
+test('unlock timeout rejects when resume hangs and ignores late resolution or rejection',async()=>harness(async({create,contexts})=>{
+ const keep=setTimeout(()=>{},1000);
+ try{
+  let resolveLate,rejectLate,changes=0;
+  const Base=globalThis.AudioContext;
+  globalThis.AudioContext=class extends Base{resume(){return new Promise((_,rej)=>{rejectLate=rej;});}};
+  const a=await create(movie(),{onChange:()=>changes++});
+  await assert.rejects(a.unlock(false,{timeoutMs:15}),/Audio device did not resume/);
+  const c1=contexts[0],afterFail=changes;
+  rejectLate(new Error('late failure'));await settle();assert.equal(changes,afterFail);assert.equal(a.state.failed,false);
+  // Recovering mode calls fail() on timeout and ignores late resolution.
+  globalThis.AudioContext=class extends Base{resume(){return new Promise(res=>{resolveLate=()=>{this.state='running';res();};});}};
+  const b=await create(movie(),{onChange:()=>changes++});
+  await b.unlock(true,{timeoutMs:15});
+  assert.equal(b.state.failed,true);assert.match(b.state.reason,/Audio device did not resume/);
+  const afterRecoverFail=changes;resolveLate();await settle();assert.equal(changes,afterRecoverFail);
+  assert.ok(c1);
+ }finally{clearTimeout(keep);}
+}));
+test('resumeContext resumes suspended context, notifies onChange, and swallows rejections',async()=>harness(async({create,contexts})=>{
+ let changes=0;
+ const a=await create(movie(),{onChange:()=>changes++});
+ a.resumeContext();assert.equal(contexts.length,0);
+ await a.unlock();const c=contexts[0];
+ c.state='suspended';const before=changes;
+ a.resumeContext();await settle();
+ assert.equal(c.state,'running');assert.equal(changes,before+1);
+ // Swallows rejection without failing audio.
+ c.state='suspended';c.resume=()=>Promise.reject(new Error('blocked'));
+ const beforeRej=changes;a.resumeContext();await settle();
+ assert.equal(changes,beforeRej);assert.equal(a.available,true);
+ // No-op after close.
+ a.close();let called=false;c.state='suspended';c.resume=()=>{called=true;return Promise.resolve();};
+ a.resumeContext();assert.equal(called,false);
+}));
+test('near-horizon safety margin re-anchors when currentTime is within 4ms of scheduledEnd',async()=>harness(async({create,contexts})=>{
+ const a=await create();await a.unlock();await settle();const c=contexts[0];
+ a.schedule(0,.08);assert.equal(a.getDiagnostics().underruns,0);
+ // Anchor is media=0 at context=0.02, scheduledEnd=0.08 -> horizon ends at context=0.10.
+ // At context=0.097 (3ms left), scheduling more audio (limit > scheduledEnd) must re-anchor.
+ c.advance(.097);a.schedule(a.clock(),.2);
+ assert.equal(a.getDiagnostics().underruns,1);assert.ok(c.sources.at(-1).when>=.116);
+}));
+test('stereo selection falls back to mono track when no stereo track exists',async()=>harness(async({create})=>{
+ const mono={...track({kind:'aac',mode:'mono'}),channels:1,config:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:1}};
+ const a=await create(movie([mono,track({inputIndex:3})]));
+ assert.equal(a.state.mode,'mono');
+ assert.equal(a.select('ambisonic',.1),true);assert.equal(a.state.mode,'ambisonic');
+ assert.equal(a.select('stereo',.2),true);assert.equal(a.state.mode,'mono');
+}));
+test('setMuted is ignored when closed and gain transitions ramp smoothly when supported',async()=>harness(async({create,contexts})=>{
+ let changes=0;
+ const a=await create(movie(),{onChange:()=>changes++});await a.unlock();
+ const g=contexts[0].nodes[0].gain,ops=[];
+ g.cancelScheduledValues=t=>ops.push(['cancel',t]);
+ g.setValueAtTime=(v,t)=>{g.value=v;ops.push(['set',v,t]);};
+ g.linearRampToValueAtTime=(v,t)=>{g.value=v;ops.push(['ramp',v,t]);};
+ contexts[0].currentTime=1.5;
+ a.setMuted(false);
+ assert.deepEqual(ops,[['cancel',1.5],['set',0,1.5],['ramp',1,1.505]]);
+ ops.length=0;a.setVolume(.4);
+ assert.deepEqual(ops,[['cancel',1.5],['set',1,1.5],['ramp',.4,1.505]]);
+ a.close();const before=changes;
+ a.setMuted(true);assert.equal(a.state.muted,false);assert.equal(changes,before);
+}));

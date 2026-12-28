@@ -17,9 +17,10 @@ export function parseSA3D(v,b,channels){
 }
 function sampleTable(v,trak,fileSize,pcm){
  const stbl=need(v,trak,['mdia','minf','stbl']),md=need(v,trak,['mdia','mdhd']);
+ if(md.start>=md.end)throw new Error('Truncated audio header.');
  const version=v.getUint8(md.start);if(version>1||md.start+(version?32:20)>md.end)throw new Error('Invalid audio media header.');
  const timescale=v.getUint32(md.start+(version?20:12));if(!timescale)throw new Error('Invalid audio timescale.');
- let offsetSeconds=0,editDuration=Infinity;const edit=descend(v,trak,['edts','elst']);if(edit){const ver=v.getUint8(edit.start),r=rows(v,edit,ver?20:12);if(ver>1||r.length!==1)throw new Error('Unsupported audio edit list.');const at=r[0],media=ver?Number(v.getBigInt64(at+8)):v.getInt32(at+4),rate=at+(ver?16:8);if(media<0||!Number.isSafeInteger(media)||v.getInt16(rate)!==1||v.getInt16(rate+2)!==0)throw new Error('Unsupported audio timeline edit.');offsetSeconds=media/timescale;const mv=children(v,0,v.byteLength).find(b=>b.type==='mvhd');if(!mv||mv.start+4>mv.end)throw new Error('Missing movie timescale for audio edit.');const mvVersion=v.getUint8(mv.start);if(mvVersion>1||mv.start+(mvVersion?32:20)>mv.end)throw new Error('Invalid movie timescale for audio edit.');const movieScale=v.getUint32(mv.start+(mvVersion?20:12)),duration=ver?Number(v.getBigUint64(at)):v.getUint32(at);if(!movieScale||!Number.isSafeInteger(duration))throw new Error('Invalid audio edit duration.');editDuration=duration/movieScale;}
+ let offsetSeconds=0,editDuration=Infinity;const edit=descend(v,trak,['edts','elst']);if(edit){if(edit.start>=edit.end)throw new Error('Truncated audio edit list.');const ver=v.getUint8(edit.start),r=rows(v,edit,ver?20:12);if(ver>1||r.length!==1)throw new Error('Unsupported audio edit list.');const at=r[0],media=ver?Number(v.getBigInt64(at+8)):v.getInt32(at+4),rate=at+(ver?16:8);if(media<0||!Number.isSafeInteger(media)||v.getInt16(rate)!==1||v.getInt16(rate+2)!==0)throw new Error('Unsupported audio timeline edit.');offsetSeconds=media/timescale;const mv=children(v,0,v.byteLength).find(b=>b.type==='mvhd');if(!mv||mv.start+4>mv.end)throw new Error('Missing movie timescale for audio edit.');const mvVersion=v.getUint8(mv.start);if(mvVersion>1||mv.start+(mvVersion?32:20)>mv.end)throw new Error('Invalid movie timescale for audio edit.');const movieScale=v.getUint32(mv.start+(mvVersion?20:12)),duration=ver?Number(v.getBigUint64(at)):v.getUint32(at);if(!movieScale||!Number.isSafeInteger(duration))throw new Error('Invalid audio edit duration.');editDuration=duration/movieScale;}
  const sz=need(v,stbl,['stsz']);if(sz.start+12>sz.end)throw new Error('Truncated audio sizes.');const fixed=v.getUint32(sz.start+4),n=v.getUint32(sz.start+8);
  if(!n||(!pcm&&n>MAX_PACKETS)||(!fixed&&sz.start+12+n*4>sz.end))throw new Error('Oversized audio sample count.');
  const timing=rows(v,need(v,stbl,['stts']),8).map(at=>({count:v.getUint32(at),delta:v.getUint32(at+4)}));
@@ -41,6 +42,7 @@ export function demuxAudioTracks(v,fileSize){
    const sd=need(v,trak,['mdia','minf','stbl','stsd']);if(sd.start+8>sd.end||v.getUint32(sd.start+4)!==1)throw new Error('Unsupported audio descriptions.');
    const e=children(v,sd.start+8,sd.end)[0];if(!e||e.start+28>e.end)throw new Error('Truncated sound entry.');const ver=v.getUint16(e.start+8),channels=v.getUint16(e.start+16),sampleRate=v.getUint32(e.start+24)/65536;
    if(![0,1].includes(ver)||![1,2,4].includes(channels)||sampleRate<8000||sampleRate>96000||!Number.isInteger(sampleRate))throw new Error('Unsupported audio format.');
+   if(e.start+(ver?44:28)>e.end)throw new Error('Truncated sound entry.');
    // QuickTime files, including clips joined by ffmpeg, keep these inside a wave box.
    const extra=children(v,e.start+(ver?44:28),e.end),wave=extra.find(b=>b.type==='wave'),find=type=>extra.find(b=>b.type===type)||(wave&&descend(v,wave,[type]));
    const spatial=parseSA3D(v,find('SA3D'),channels);
