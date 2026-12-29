@@ -20,10 +20,10 @@ function fixture({video=[[[100,40]],[[100,40]]],spatial=false,pcmRate=48000}={})
  }
  return new File([box('mdat',Buffer.alloc(count+pcmFrames*16)),box('moov',...video.map(runs=>track(false,runs)),track(true),...extra)],'private.360');
 }
-async function harness(run,{manual=false,file=fixture()}={}){
+async function harness(run,{manual=false,file=fixture(),onConfigure=()=>{}}={}){
  const keys=['isSecureContext','VideoDecoder','EncodedVideoChunk','AudioContext','AudioDecoder','EncodedAudioChunk','requestAnimationFrame','cancelAnimationFrame'];const saved=Object.fromEntries(keys.map(k=>[k,globalThis[k]]));
  const videos=[],contexts=[],sources=[],frames=[];let tick,windowRequests=0;
- class VideoDecoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';this.chunks=[];videos.push(this);}configure(){}decode(c){this.chunks.push(c);}emit(n=4){for(const c of this.chunks.splice(0,n)){const f={timestamp:c.timestamp,duration:c.duration,closed:false,close(){this.closed=true;}};frames.push(f);this.o.output(f);}}async flush(){this.emit(Infinity);}close(){this.state='closed';}}
+ class VideoDecoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';this.chunks=[];videos.push(this);}configure(){onConfigure();}decode(c){this.chunks.push(c);}emit(n=4){for(const c of this.chunks.splice(0,n)){const f={timestamp:c.timestamp,duration:c.duration,closed:false,close(){this.closed=true;}};frames.push(f);this.o.output(f);}}async flush(){this.emit(Infinity);}close(){this.state='closed';}}
  class AudioDecoder{static async isConfigSupported(){return {supported:true};}constructor(o){this.o=o;this.state='configured';}configure(){}decode(c){queueMicrotask(()=>{if(this.state==='closed')return;this.o.output({timestamp:c.timestamp,sampleRate:48000,numberOfChannels:2,numberOfFrames:1920,copyTo(p){p.fill(.1);},close(){}});});}async flush(){}close(){this.state='closed';}}
  class AudioContext{constructor({sampleRate}={}){this.sampleRate=sampleRate;this.currentTime=0;this.state='suspended';this.destination={};contexts.push(this);}createGain(){return {gain:{value:0,setValueAtTime(){}},connect(){},disconnect(){}};}createBuffer(c,n,rate){return {numberOfChannels:c,length:n,sampleRate:rate,copyToChannel(){}};}createBufferSource(){const s={connect(){},disconnect(){},start(when,offset,duration){Object.assign(this,{when,offset,duration});},stop(){this.stopped=true;}};sources.push(s);return s;}async resume(){this.state='running';}async close(){this.state='closed';}}
  Object.assign(globalThis,{isSecureContext:true,VideoDecoder,AudioDecoder,AudioContext,EncodedVideoChunk:class{constructor(c){Object.assign(this,c);}},EncodedAudioChunk:class{constructor(c){Object.assign(this,c);}},requestAnimationFrame:cb=>{windowRequests++;tick=cb;return 1;},cancelAnimationFrame(){}});
@@ -261,4 +261,34 @@ test('automatic playback still times out when the replacement device cannot resu
    assert.equal(player.playing,false);assert.equal(contexts.length,2);
   }finally{clearTimeout(keep);}
  },{file:fixture({spatial:true,pcmRate:44100})});
+});
+
+test('diagnostics time each start-up step, with no names or paths',async()=>{
+ await harness(async({player,videos,tick,settle})=>{
+  const startup=()=>player.getDiagnostics().startup;
+  assert.ok(startup().metadataMilliseconds>=0);assert.ok(startup().decodersReadyMilliseconds>=0);assert.equal(startup().firstPictureMilliseconds,null);
+  videos.forEach(v=>v.emit());await settle();tick(0);const first=startup().firstPictureMilliseconds;assert.ok(first>=startup().metadataMilliseconds);
+  await player.play();await settle();tick(1);assert.ok(startup().audioStartMilliseconds>=0);assert.ok(startup().playStartMilliseconds>=startup().audioStartMilliseconds);
+  tick(2);assert.equal(startup().firstPictureMilliseconds,first);assert.ok(Object.entries(startup()).every(([name,value])=>name==="prepared"?value===false:Number.isFinite(value)));
+ });
+});
+
+test('decoder timing includes configuring both decoders',async()=>{
+ const now=performance.now;let clock=0;performance.now=()=>clock;
+ try{
+  await harness(async({player})=>{const {metadataMilliseconds,decodersReadyMilliseconds}=player.getDiagnostics().startup;assert.equal(metadataMilliseconds,0);assert.equal(decodersReadyMilliseconds,80);},{onConfigure(){clock+=40;}});
+ }finally{performance.now=now;}
+});
+test('a pending, refused or canceled Play never shows the timings of an earlier one',async()=>{
+ await harness(async({player,videos,contexts,tick,settle})=>{
+  const times=()=>{const {audioStartMilliseconds,playStartMilliseconds}=player.getDiagnostics().startup;return [audioStartMilliseconds,playStartMilliseconds];};
+  videos.forEach(v=>v.emit());await settle();tick(0);await player.play();await settle();tick(1);assert.ok(times().every(Number.isFinite));
+  const recorded=times();player.play();assert.deepEqual(times(),recorded,'Play while playing is ignored');
+  player.pause();const context=contexts[0],resume=context.resume;let refuse;
+  context.state='suspended';context.resume=()=>new Promise((resolve,reject)=>refuse=reject);
+  const refused=player.play();assert.deepEqual(times(),[null,null]);
+  refuse(new Error('Synthetic refusal'));await assert.rejects(refused,/Synthetic refusal/);assert.deepEqual(times(),[null,null]);
+  const canceled=player.play();player.pause();refuse(new Error('Too late'));await canceled.catch(()=>{});assert.deepEqual(times(),[null,null]);
+  context.resume=resume;await player.play();await settle();tick(2);assert.ok(times().every(Number.isFinite));
+ });
 });

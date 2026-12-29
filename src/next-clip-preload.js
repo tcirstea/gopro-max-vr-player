@@ -20,7 +20,7 @@ export async function prepareNextClip(file,{signal}={}){
   check(signal);const info=await inspectFile(file,{allowBrowser:true});check(signal);
   if(info.nativeCandidate){
    movie=await demuxNative(file);check(signal);
-   await movie.prepare();check(signal);
+   await movie.prepare(signal);check(signal);
    return {info,movie,close(){movie.close();}};
   }
   // Browser clips always use flat projection. Never play hidden video just

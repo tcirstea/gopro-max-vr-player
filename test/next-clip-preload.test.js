@@ -84,3 +84,21 @@ test('browser-supported non-MP4 files warm bounded original bytes with original 
   assert.equal(ready.info.browserFallback,true);assert.equal(ready.blob.type,type);assert.deepEqual(await ready.blob.arrayBuffer(),await file.arrayBuffer());ready.close();
  }
 });
+
+test('leaving the prepared clip stops its remaining reads, and the next preparation waits for the running one',async()=>{
+ const MiB=1024*1024,data=new Uint8Array(await movie().arrayBuffer()),moov=data.slice(new DataView(data.buffer).getUint32(0)),mdat=128*MiB;
+ const header=words(mdat,0x6d646174),reads=[];
+ // Two sparse 128 MiB clips. Chunk reads settle by hand, metadata reads at once.
+ const large=name=>({name,size:mdat+moov.length,slice(start,end){return {arrayBuffer(){
+  const produce=()=>{const out=new Uint8Array(end-start);for(const [at,bytes] of [[0,header],[mdat,moov]]){const a=Math.max(start,at),b=Math.min(end,at+bytes.length);if(b>a)out.set(bytes.subarray(a-at,b-at),a-start);}return out.buffer;};
+  if(end-start<MiB)return Promise.resolve(produce());
+  return new Promise(resolve=>reads.push({name,start,finish:()=>resolve(produce())}));
+ }};}});
+ const a=large('a.360'),b=large('b.360'),cache=createNextClipPreloader(),wait=async()=>{for(let i=0;i<12;i++)await settle();};
+ cache.consider('a',a);await wait();assert.deepEqual(reads.map(r=>r.name),['a.360']);
+ cache.cancel();cache.consider('b',b);await wait();assert.equal(reads.length,1,'one physical preparation at a time');
+ reads[0].finish();await wait();assert.deepEqual(reads.map(r=>[r.name,r.start]),[['a.360',0],['b.360',0]]);
+ for(let i=1;i<reads.length;i++){reads[i].finish();await wait();}
+ assert.equal(reads.filter(r=>r.name==='b.360').length,8,'an undisturbed preparation still stages 64 MiB');
+ const ready=cache.take('b',b);assert.ok(ready);ready.close();cache.close();
+});

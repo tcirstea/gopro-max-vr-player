@@ -38,11 +38,11 @@ The active desktop or immersive-XR render loop advances native playback; it does
 
 ## Bounds and privacy
 
-- Audio reads reuse the same shared small-file buffer / 64 MiB chunk cache as video. The existing **256 MiB cached-plus-in-flight compressed-input ceiling** remains in place; the budget is not a total process-memory bound.
+- Audio reads reuse the same shared small-file buffer / 8 MiB chunk cache as video. The existing **256 MiB cached-plus-in-flight compressed-input ceiling** remains in place; the budget is not a total process-memory bound.
 - Compressed AAC has at most 24 outstanding decoder inputs. Decoded audio plus pending inputs is bounded; the scheduler retains about one second of decoded media, not the whole recording. PCM packets are grouped to at most 4096 frames each, avoiding per-frame objects for a long PCM track.
 - Shared-cache demand eviction can replace an inactive old-current audio region; active sample reads remain protected. At most two physical chunk reads run simultaneously. Telemetry is a dedicated consumer of the same shared input cache, with a separate bounded parsed-orientation cache.
 - In **Save playback diagnostics**, `playback.audio.stallRecoveries` counts completed AAC stall recovery flushes for the clip. End-of-track flushes and recoveries canceled by a seek or mode switch are excluded.
-- Playback diagnostics v7 includes only technical audio mode, format, clock, scheduling and queue counters, and failure reasons. For a rejected track the reason describes only the file's structure. For a run-time failure it is a fixed text from this project or just the type of a browser error, whose message could quote a file name. No audio samples, footage, filenames, paths, raw metadata or automatic uploads.
+- Playback diagnostics v8 includes only technical audio mode, format, clock, scheduling and queue counters, and failure reasons. For a rejected track the reason describes only the file's structure. For a run-time failure it is a fixed text from this project or just the type of a browser error, whose message could quote a file name. No audio samples, footage, filenames, paths, raw metadata or automatic uploads.
 
 ## Evidence and remaining gates
 

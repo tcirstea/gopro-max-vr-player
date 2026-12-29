@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {inspectFile,formatTime} from '../src/inspect.js';
+import {inspectFile,formatTime,readMovie} from '../src/inspect.js';
 const box=(type,...payload)=>{const data=Buffer.concat(payload);const head=Buffer.alloc(8);head.writeUInt32BE(data.length+8);head.write(type,4);return Buffer.concat([head,data]);};
 function track(codec='hvc1',type='vide'){
  const h=Buffer.alloc(12);h.write(type,8);const sample=Buffer.alloc(28);sample.writeUInt16BE(4096,24);sample.writeUInt16BE(1344,26);
@@ -34,4 +34,20 @@ test('short header or moov reads are truncation, not partial metadata',async()=>
  await assert.rejects(()=>inspectFile(shortMoov),/Truncated/);
  const shortHeader={size:data.length,name:'clip.360',slice:(a,b)=>new Blob([data.subarray(a,Math.min(b,a+4))])};
  await assert.rejects(()=>inspectFile(shortHeader),/Truncated/);
+});
+
+// Counts physical reads of one synthetic file.
+function counted(data,{failFirst=false}={}){let reads=0;return {size:data.length,name:'clip.360',get reads(){return reads;},slice(a,b){const n=++reads;return {async arrayBuffer(){if(failFirst&&n===1)throw new Error('Transient read');return Uint8Array.from(data.subarray(a,b)).buffer;}};}};}
+test('a clip reads its movie metadata from storage once, even for concurrent users',async()=>{
+ const input=counted(Buffer.concat([box('mdat',Buffer.alloc(64)),box('moov',track())]));
+ const [a,b]=await Promise.all([readMovie(input),readMovie(input)]);assert.equal(a.moov,b.moov);
+ await inspectFile(input);assert.equal(input.reads,3,'two box headers and one movie box');
+});
+test('failed metadata reads are retried, and old clips are dropped before metadata exceeds its budget',async()=>{
+ const moov=Buffer.concat([box('mdat',Buffer.alloc(64)),box('moov',track())]),flaky=counted(moov,{failFirst:true});
+ await assert.rejects(readMovie(flaky),/Transient/);assert.equal((await inspectFile(flaky)).videoTracks.length,1);
+ const large=Array.from({length:3},()=>counted(box('moov',box('free',Buffer.alloc(12*1024*1024)))));
+ for(const input of large)await readMovie(input);
+ await readMovie(large[2]);assert.equal(large[2].reads,2,'recent clips stay cached');
+ await readMovie(large[0]);assert.equal(large[0].reads,4,'the oldest was dropped to stay within 16 MiB');
 });

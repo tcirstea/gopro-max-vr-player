@@ -105,12 +105,14 @@ test('natural native EOF adopts warmed successor without a second standby player
  h.el('muted').checked=false;h.el('muted').emit('change');const sourceCount=h.sources.length;ended(h.players[0]);assert.equal(h.players.length,1,'handoff leaves decoder callback before closing frames');await settlePreload();
  assert.equal(h.players.length,2);assert.equal(h.players[1].options.preparedMovie,warm.movie);assert.equal(h.players[1].playing,true);assert.equal(h.players[1].muted,false);assert.equal(h.players[0].closed,true);assert.equal(warm.closed,0,'movie ownership belongs to successor now');assert.equal(h.sources.length,sourceCount,'hold last texture instead of replacing it with demo');
 });
-test('manual Next or gallery selection discards warmed data and retains ordinary selection behavior',async()=>{
+test('manual Next or gallery selection adopts the prepared successor, and any other clip discards it',async()=>{
  for(const gallery of [false,true]){
   const warm=warmResult(),h=setup({prepare:async()=>warm});await h.context.setPlaylist(files);advancing(h.players[0]);await settlePreload();
   if(gallery)await h.context.selectPlaylistItem(vm.runInContext('playlist[1].id',h.context));else await h.context.selectClip(1,true);
-  assert.equal(warm.closed,1);assert.equal(h.players[1].options.preparedMovie,undefined);assert.equal(h.players[1].playing,true);assert.equal(h.players[1].file,files[1]);
+  assert.equal(h.players[1].options.preparedMovie,warm.movie);assert.equal(h.players[1].playing,true);assert.equal(h.players[1].file,files[1]);
  }
+ const warm=warmResult(),h=setup({prepare:async()=>warm});await h.context.setPlaylist(files);advancing(h.players[0]);await settlePreload();
+ await h.context.selectClip(0,true);assert.equal(warm.closed,1);assert.equal(h.players[1].options.preparedMovie,undefined);assert.equal(h.players[1].file,files[0]);
 });
 test('sorting retargets by stable identity and only the newly ordered successor is adopted',async()=>{
  const prepared=[];const h=setup({prepare:async file=>{const value=warmResult();prepared.push({file,value});return value;}});

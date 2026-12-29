@@ -4,12 +4,16 @@ import {createMaxStabilization} from './max-stabilization.js';
 // A codec can retain inputs internally after decodeQueueSize reaches zero. Do not
 // confuse these with queued decode requests, or a small output budget deadlocks it.
 const OUTPUT_BUFFER=6, MAX_IN_FLIGHT=24, DECODE_QUEUE=4, START_BUFFER=3;
-export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=()=>{},autoTick=true,preparedMovie=null,initialTime=0}){
+export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=()=>{},autoTick=true,preparedMovie=null,initialTime=0,startedAt=performance.now()}){
  if(!globalThis.isSecureContext||!globalThis.VideoDecoder){preparedMovie?.close();throw new Error('Native MAX playback needs WebCodecs in a secure context (HTTPS or localhost).');}
- const movie=preparedMovie||await demuxNative(file);
+ // Where opening and starting a clip spend their time, for the diagnostics report.
+ // The first four count from choosing the clip, the last two from the latest Play
+ // and stay empty until it gets that far.
+ const startup={prepared:!!preparedMovie,metadataMilliseconds:null,decodersReadyMilliseconds:null,firstReadMilliseconds:null,firstPictureMilliseconds:null,audioStartMilliseconds:null,playStartMilliseconds:null};
+ const movie=preparedMovie||await demuxNative(file);startup.metadataMilliseconds=performance.now()-startedAt;
  const configs=movie.tracks.map(t=>({...t.config,hardwareAcceleration:'prefer-hardware',optimizeForLatency:true}));
  try{for(const config of configs){const result=await VideoDecoder.isConfigSupported(config);if(!result.supported)throw new Error(`This device cannot decode ${config.codec} at ${config.codedWidth} × ${config.codedHeight} through WebCodecs. Try a browser/OS with hardware HEVC support.`);}}catch(error){movie.close();throw error;}
- let audio=null,stabilization=null,playRequest=0,initializing=true;
+ let audio=null,stabilization=null,playRequest=0,initializing=true,playAt=null;
  let generation=0,closed=false,playing=false,buffering=false,ended=false,currentTime=0,target=0,mediaClock=0,lastTick=null,streams=[],shown=[],shownEnd=0,raf=0,failed=false;
  const stats={presentedPairs:0,droppedPairs:0,unpairedFrames:0,bufferingEvents:0,seeks:0,uploadMilliseconds:0,maxUploadMilliseconds:0,animationTicks:0,maxAnimationGapMilliseconds:0};
  const notify=()=>onState({playing,buffering,preparing:movie.getInputState().preparing,inputStrategy:movie.getInputState().strategy,currentTime,duration:movie.duration,audio:audio?.state});
@@ -29,6 +33,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
     let rotation=null;
     if(s.trackIndex===0){rotation=await stabilization?.prepare(sample.timestamp);if(g!==generation||closed||failed)return;}
     const data=await movie.read(sample,s.trackIndex,s.index-1);if(g!==generation||closed||failed)return;
+    startup.firstReadMilliseconds??=performance.now()-startedAt;
     s.inFlight.push({timestamp:sample.timestamp,duration:sample.duration,stabilization:rotation,submittedAt:performance.now()});s.submitted++;s.maxInFlight=Math.max(s.maxInFlight,s.inFlight.length+s.frames.length);
     s.decoder.decode(new EncodedVideoChunk({type:sample.key?'key':'delta',timestamp:sample.timestamp,duration:sample.duration,data}));
    }
@@ -51,6 +56,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    streams.push(s);s.decoder.configure(configs[trackIndex]);
    s.decoder.ondequeue=()=>pump(s,g);
   }} catch(error){fail(error);throw error;}
+  startup.decodersReadyMilliseconds??=performance.now()-startedAt;
   streams.forEach(s=>pump(s,g));notify();
  }
  function setBuffering(value){if(buffering===value)return;buffering=value;if(value){stats.bufferingEvents++;if(audio?.available){const pauseAt=Math.max(mediaClock,audio.clock());mediaClock=pauseAt;audio.pause(pauseAt);}else audio?.pause(mediaClock);}notify();}
@@ -72,7 +78,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
    // before pause() clears the anchor; the previous RAF mediaClock is stale.
    if(playing&&audio?.available&&!audio.ready){if(!buffering)mediaClock=audio.clock();setBuffering(true);}
    const audioEnd=audio?.available?audio.readyEnd(mediaClock):movie.duration;
-   if(playing&&buffering&&(complete||streams.every(s=>s.frames.length>=START_BUFFER||s.done))&&(!audio?.available||(audio.ready&&audioEnd>=Math.min(movie.duration,mediaClock+.04)-.000002))){setBuffering(false);resumed=true;}
+   if(playing&&buffering&&(complete||streams.every(s=>s.frames.length>=START_BUFFER||s.done))&&(!audio?.available||(audio.ready&&audioEnd>=Math.min(movie.duration,mediaClock+.04)-.000002))){setBuffering(false);resumed=true;if(playAt!==null){startup.playStartMilliseconds=performance.now()-playAt;playAt=null;}}
    let desired=playing?(buffering?mediaClock:audio?.available?audio.clock():mediaClock+(resumed?0:elapsed)):Math.max(target,currentTime);
    // Freeze at the end of available paired media, not the wall clock. A slow
    // decoder must never cause a seek-like rush through frames or a false EOF.
@@ -93,7 +99,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
     // Keep the seek clock so resuming can start with the buffered samples.
     const frameTime=next[0].frame.timestamp/1e6;
     currentTime=playing?frameTime:Math.min(desired,frameTime);
-    stats.presentedPairs++;uploaded=true;}}catch(error){next.forEach(f=>f.frame.close());fail(error);}if(uploaded&&!closed&&!failed)notify();}
+    stats.presentedPairs++;uploaded=true;startup.firstPictureMilliseconds??=performance.now()-startedAt;}}catch(error){next.forEach(f=>f.frame.close());fail(error);}if(uploaded&&!closed&&!failed)notify();}
    if(!closed&&!failed&&g===generation){
     mediaClock=desired;
     if(playing){
@@ -112,6 +118,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
  // The renderer can drive this from its active window/XR loop instead.
  return {advance:tick,duration:movie.duration,get currentTime(){return Math.min(movie.duration,Math.max(target,playing&&!buffering&&audio.available?audio.clock():mediaClock));},get playing(){return playing;},get audioState(){return audio.state;},play(options){
   if(closed||failed||playing)return;
+  playAt=performance.now();startup.audioStartMilliseconds=startup.playStartMilliseconds=null;
   const begin=()=>{if(ended||currentTime>=movie.duration)seek(0);mediaClock=Math.max(target,currentTime);lastTick=null;playing=true;setBuffering(true);notify();};
   if(!audio.available){begin();return;}
   const request=++playRequest;
@@ -127,6 +134,7 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
     catch(error){if(request===playRequest&&audio.available&&audio.hasContext)throw error;}
     if(request!==playRequest||closed||failed)return;
    }while(audio.available&&!audio.hasContext);
+   if(audio.available)startup.audioStartMilliseconds=performance.now()-playAt;
    begin();
   })();
  },pause(){if(closed||failed)return;playRequest++;if(audio.available&&!buffering)mediaClock=audio.clock();playing=false;buffering=false;target=currentTime=mediaClock;audio.pause(mediaClock);lastTick=null;notify();},seek,
@@ -139,6 +147,6 @@ export async function createNativePlayer(file,{onFrames,onState=()=>{},onError=(
   const at=playing&&!buffering&&audio.available?audio.clock():mediaClock;
   if(audio.select(mode,at,playing)){mediaClock=at;if(playing)setBuffering(true);}
  },
- getDiagnostics(){return {version:7,audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,skipped:s.skipped,pending:s.inFlight.length,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
+ getDiagnostics(){return {version:8,startup:{...startup},audio:audio.getDiagnostics(),stabilization:stabilization.getDiagnostics(),inputState:movie.getInputState(),input:movie.getReadDiagnostics(),limits:{outputFrames:OUTPUT_BUFFER,inFlight:MAX_IN_FLIGHT,decodeQueue:DECODE_QUEUE,startFrames:START_BUFFER},state:{playing,buffering,failed,currentTime,mediaClock,duration:movie.duration},counters:{...stats},tracks:streams.map(s=>({codec:s.track.config.codec,width:s.track.config.codedWidth,height:s.track.config.codedHeight,hardwareAcceleration:'prefer-hardware',submitted:s.submitted,decoded:s.decoded,skipped:s.skipped,pending:s.inFlight.length,queued:s.decoder.decodeQueueSize||0,bufferedFrames:s.frames.length,maxInFlight:s.maxInFlight,decodeMilliseconds:s.decodeMilliseconds,maxDecodeMilliseconds:s.maxDecodeMilliseconds,done:s.done}))};},
  close(){closed=true;playRequest++;generation++;audio?.close();stabilization?.close();if(raf){cancelAnimationFrame(raf);raf=0;}dispose();movie.close();shown.forEach(f=>f.frame.close());shown=[];}};
 }

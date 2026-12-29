@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createSampleReader,READ_AHEAD_BYTES,createMovieInput,SMALL_FILE_PRELOAD_BYTES} from '../src/native-demux.js';
+import {LARGE_FILE_CHUNK_BYTES} from '../src/chunked-input.js';
 
 function source(size=128){
  const bytes=Uint8Array.from({length:size},(_,i)=>i%251),reads=[];
@@ -62,15 +63,15 @@ test('small-file preparation shares one local read and backing buffer across tra
  assert.equal(input.getInputState().preparing,false);input.close();assert.equal(input.getReadDiagnostics()[0].cachedBytes,0);
  await assert.rejects(input.read({offset:0,size:4}),/closed/);
 });
-test('preload ceiling is inclusive; larger files use shared 64 MiB chunk prefetch',async()=>{
+test('preload ceiling is inclusive; larger files use shared chunk prefetch',async()=>{
  const calls=[];
  const atLimit=createMovieInput({size:SMALL_FILE_PRELOAD_BYTES,slice(){assert.fail('Constructing input must not read');}});
  assert.equal(atLimit.getInputState().strategy,'preload-small-file');atLimit.close();
  const input=createMovieInput({size:SMALL_FILE_PRELOAD_BYTES+1,slice(start,end){calls.push([start,end]);return new Blob([new Uint8Array(end-start)]);}});
  assert.equal(input.getInputState().strategy,'chunked-prefetch');
- await Promise.all([input.read({offset:0,size:1},0),input.read({offset:READ_AHEAD_BYTES*2,size:1},1)]);
- assert.equal(calls.filter(([start])=>start===0).length,1,'both tracks share one 64 MiB chunk');
- assert.ok(calls.every(([start,end])=>end-start<=SMALL_FILE_PRELOAD_BYTES));
+ await Promise.all([input.read({offset:0,size:1},0),input.read({offset:LARGE_FILE_CHUNK_BYTES-1,size:1},1)]);
+ assert.equal(calls.filter(([start])=>start===0).length,1,'both tracks share one chunk');
+ assert.ok(calls.every(([start,end])=>end-start<=LARGE_FILE_CHUNK_BYTES));
  assert.equal(input.getReadDiagnostics().length,1);
  assert.ok(input.getReadDiagnostics()[0].reservedBytes<=4*SMALL_FILE_PRELOAD_BYTES);input.close();
 });
@@ -90,11 +91,11 @@ test('closing a pending shared preparation prevents decoder input and cache rete
  assert.ok(results.every(r=>r.status==='rejected'));assert.equal(reads,1);assert.equal(input.getReadDiagnostics()[0].cachedBytes,0);assert.equal(input.getInputState().preparing,false);
 });
 
-test('standby large-file preparation warms only one chunk, reuses it after reset and starts no lookahead',async()=>{
+test('standby large-file preparation warms 64 MiB in order, reuses it after reset and starts no lookahead',async()=>{
  const reads=[],size=SMALL_FILE_PRELOAD_BYTES*4,tracks=[{samples:[{offset:SMALL_FILE_PRELOAD_BYTES+8,size:4},{offset:SMALL_FILE_PRELOAD_BYTES*2,size:4}]}];
  const input=createMovieInput({size,slice(a,b){reads.push([a,b]);return new Blob([new Uint8Array(b-a)]);}},tracks);
  await input.prepare();await new Promise(r=>setImmediate(r));
- assert.deepEqual(reads,[[SMALL_FILE_PRELOAD_BYTES,SMALL_FILE_PRELOAD_BYTES*2]]);assert.equal(input.getReadDiagnostics()[0].reservedBytes,SMALL_FILE_PRELOAD_BYTES);assert.equal(input.getReadDiagnostics()[0].prefetchReadOperations,0);
+ assert.deepEqual(reads,Array.from({length:SMALL_FILE_PRELOAD_BYTES/LARGE_FILE_CHUNK_BYTES},(_,i)=>[SMALL_FILE_PRELOAD_BYTES+i*LARGE_FILE_CHUNK_BYTES,SMALL_FILE_PRELOAD_BYTES+(i+1)*LARGE_FILE_CHUNK_BYTES]));assert.equal(input.getReadDiagnostics()[0].reservedBytes,SMALL_FILE_PRELOAD_BYTES);assert.equal(input.getReadDiagnostics()[0].prefetchReadOperations,0);
  input.reset();await input.read(tracks[0].samples[0],0,0);assert.equal(reads.filter(([a])=>a===SMALL_FILE_PRELOAD_BYTES).length,1);input.close();
 });
 test('standby short-file preparation reuses the one shared allocation across decoder reads',async()=>{
@@ -123,7 +124,7 @@ test('cache hit and invalid read during an in-flight miss do not discard the fet
  assert.equal(reader.getDiagnostics().readOperations,2);assert.equal(reader.getDiagnostics().cacheHits,2);
 });
 
-test('concurrent large-file prepare calls deduplicate into one read and retry after failure',async()=>{
+test('concurrent large-file prepare calls share each read and retry after failure',async()=>{
  let reads=0,pending=[];
  const size=SMALL_FILE_PRELOAD_BYTES*2,tracks=[{samples:[{offset:8,size:4}]}];
  const input=createMovieInput({size,slice(a,b){reads++;return {arrayBuffer:()=>new Promise((resolve,reject)=>pending.push(()=>reads===1?reject(new Error('Transient chunk error')):resolve(new ArrayBuffer(b-a))))};}},tracks);
@@ -134,7 +135,23 @@ test('concurrent large-file prepare calls deduplicate into one read and retry af
   const failed=await first;assert.ok(failed.every(r=>r.status==='rejected'));
   const second=Promise.all([input.prepare(),input.prepare()]);
   await new Promise(r=>setImmediate(r));assert.equal(reads,2);
-  pending.shift()();await second;
+  const chunks=SMALL_FILE_PRELOAD_BYTES/LARGE_FILE_CHUNK_BYTES;
+  for(let i=0;i<chunks;i++){assert.equal(pending.length,1);pending.shift()();await new Promise(r=>setImmediate(r));}
+  await second;assert.equal(reads,1+chunks);
   assert.equal(input.getInputState().preparing,false);
+ }finally{input.close();}
+});
+
+test('canceling a standby preparation lets the running read settle and starts no other',async()=>{
+ const pending=[],starts=[],size=SMALL_FILE_PRELOAD_BYTES*2,tracks=[{samples:[{offset:8,size:4}]}];
+ const input=createMovieInput({size,slice(a,b){starts.push(a);return {arrayBuffer:()=>new Promise(resolve=>pending.push(()=>resolve(new ArrayBuffer(b-a))))};}},tracks);
+ const settle=()=>new Promise(r=>setImmediate(r)),abort=new AbortController();
+ try{
+  let outcome=null;const job=input.prepare(abort.signal).then(()=>'ready',error=>error.name).then(value=>outcome=value);
+  await settle();pending.shift()();await settle();assert.deepEqual(starts,[0,LARGE_FILE_CHUNK_BYTES]);
+  abort.abort();await settle();assert.equal(outcome,null,'the preload slot stays taken while its read is running');
+  pending.shift()();await job;await settle();
+  assert.equal(outcome,'AbortError');assert.equal(starts.length,2);assert.equal(input.getReadDiagnostics()[0].activeReads,0);
+  await assert.rejects(input.prepare(abort.signal),{name:'AbortError'});assert.equal(starts.length,2);
  }finally{input.close();}
 });
